@@ -95,13 +95,59 @@ def iter_notes(*, include_daily: bool = False):
         yield p, rel
 
 
+def infer_title(body: str, stem: str) -> str:
+    """First H1 outside code fences (wiki-links cleaned); falls back to the file stem.
+
+    Notes written without frontmatter — e.g. straight from a phone — still get a real
+    title in search hits, link resolution and inventories."""
+    fenced = False
+    for line in body.splitlines():
+        if line.lstrip().startswith(("```", "~~~")):
+            fenced = not fenced
+            continue
+        if fenced:
+            continue
+        m = re.match(r"^#\s+(.+?)\s*$", line)
+        if m:
+            t = re.sub(r"[`*_]", "", clean_wikilinks(m.group(1))).strip()
+            if t:
+                return t
+    return stem
+
+
+def infer_description(body: str, limit: int = 200) -> str:
+    """First prose line outside fences/headings (wiki-links cleaned), capped at `limit`.
+
+    Used as the chunk description when frontmatter has none, so bare notes still carry a
+    one-line summary into embeddings and hit previews."""
+    fenced = False
+    for line in body.splitlines():
+        if line.lstrip().startswith(("```", "~~~")):
+            fenced = not fenced
+            continue
+        if fenced:
+            continue
+        s = line.strip()
+        if not s or s.startswith("#"):
+            continue
+        text = re.sub(r"[`*_]", "", clean_wikilinks(s)).strip()
+        if not text:
+            continue
+        if len(text) > limit:
+            cut = text[:limit]
+            sp = cut.rfind(" ")
+            text = cut[:sp] + "…" if sp > limit // 4 else cut + "…"
+        return text
+    return ""
+
+
 def parse_note(p: Path) -> tuple[dict, str, list[str], list[str], str]:
     """(frontmatter, title, tags, aliases, body)."""
     raw = p.read_text(encoding="utf-8")
     block, body = frontmatter.split(raw)
     fm = frontmatter.parse(block)
-    title = fm.get("title") or p.stem
-    tags = fm.get("tags", [])
+    title = fm.get("title") or infer_title(body, p.stem)
+    tags = fm.get("tags") or []
     if isinstance(tags, str):
         tags = [t.strip() for t in tags.split(",") if t.strip()]
     aliases = fm.get("aliases", []) or []
@@ -113,6 +159,7 @@ def parse_note(p: Path) -> tuple[dict, str, list[str], list[str], str]:
 def chunks_for(p: Path, rel: str) -> list[dict]:
     """Index-ready chunk records for one note (payload dicts, no engine specifics)."""
     fm, title, tags, aliases, body = parse_note(p)
+    desc = str(fm.get("description", "") or "").strip() or infer_description(body)
     mtime = p.stat().st_mtime
     out = []
     for i, (heading_path, chunk_text) in enumerate(split_by_headings(title, tags, aliases, body)):
@@ -121,8 +168,8 @@ def chunks_for(p: Path, rel: str) -> list[dict]:
             "note_title": str(title),
             "heading_path": heading_path,
             "text": chunk_text,
-            "embed_text": contextualize(title, tags, aliases, heading_path, str(fm.get("description", "")) + "\n" + chunk_text),
-            "description": str(fm.get("description", "")),
+            "embed_text": contextualize(title, tags, aliases, heading_path, desc + "\n" + chunk_text),
+            "description": desc,
             "tags": tags,
             "aliases": aliases,
             "links": extract_links(chunk_text),

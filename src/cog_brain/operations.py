@@ -14,6 +14,7 @@ Write:
   write_note(...)   -> creates a schema-valid note (description required; link targets checked)
   update_note(...)  -> patches frontmatter and/or body in place, bumps `updated`
   index_now(full)   -> runs the incremental indexer (write/update call it automatically)
+  normalize_notes(apply)  -> backfills frontmatter into plain notes (dry-run unless apply)
 
 Everything here resolves wiki-link targets by note STEM and TITLE, so `[[some-note]]` and a
 Russian `title` both work. The index lives in ``$COG_BRAIN_STATE_DIR/index.db`` + Qdrant;
@@ -211,6 +212,43 @@ def list_notes(tag: str | None = None, folder: str | None = None, limit: int = 2
                     "retracted": str(fm.get("retracted", "")).strip().lower() in ("true", "yes", "1")})
     out.sort(key=lambda x: x["file_path"])
     return json.dumps({"count": len(out), "notes": out[:limit]}, ensure_ascii=False, indent=1)
+
+def normalize_notes(apply: bool = False) -> str:
+    """Backfill frontmatter into plain notes: title (first H1 or file stem), description
+    (first prose line), date/updated (file mtime), type=zettel. Dry-run by default.
+
+    Existing frontmatter fields, comments and unknown keys are preserved; malformed YAML is
+    reported under `skipped`, never rewritten. With apply=True changed notes are written and
+    the index is refreshed."""
+    from cog_brain import frontmatter, indexer, storage
+    changed, skipped = [], []
+    for p, rel in chunking.iter_notes():
+        raw = p.read_text(encoding="utf-8", errors="replace")
+        try:
+            block, body = frontmatter.split(raw)
+            fm = frontmatter.parse(block)
+        except Exception as e:  # noqa: BLE001
+            skipped.append({"file_path": rel, "reason": f"malformed YAML: {e}"})
+            continue
+        day = date.fromtimestamp(p.stat().st_mtime).isoformat()
+        fills = {"title": chunking.infer_title(body, p.stem),
+                 "description": chunking.infer_description(body),
+                 "date": day, "updated": day, "type": "zettel"}
+        missing = [k for k, v in fills.items() if not str(fm.get(k, "")).strip()]
+        if not missing:
+            continue
+        for k in missing:
+            if fills[k]:
+                fm[k] = fills[k]
+        text = frontmatter.dump(fm) + ("\n\n" + body.lstrip("\n") if body.strip() else "\n")
+        changed.append({"file_path": rel, "fills": [k for k in missing if fills[k]]})
+        if apply:
+            storage.atomic_write(p, text)
+    if apply and changed:
+        print(indexer.run(), file=sys.stderr)
+    return json.dumps({"applied": apply, "changed": len(changed), "notes": changed,
+                       "skipped": skipped}, ensure_ascii=False, indent=1)
+
 
 def outline(file_path: str) -> str:
     """Headings of a note with their levels — cheap context before reading the whole thing."""

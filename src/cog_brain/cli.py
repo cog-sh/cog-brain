@@ -2,7 +2,7 @@
 
 The MCP server (``cog-brain``) is what agents call; this is for humans at a
 shell: inspect index health, diagnose, pick a backend, reindex, and trace a
-retrieval query. Nothing here mutates the vault.
+retrieval query. Nothing here mutates the vault except `normalize --apply`.
 """
 from __future__ import annotations
 
@@ -152,6 +152,12 @@ def _lint(args) -> int:
     return 0
 
 
+def _normalize(args) -> int:
+    from cog_brain import operations
+    print(operations.normalize_notes(apply=args.apply))
+    return 0
+
+
 def _graph(args) -> int:
     from cog_brain import graph
     text = graph.export_graphml() if args.export == "graphml" else graph.export_csv()
@@ -232,7 +238,7 @@ def main() -> None:
 
     call = sub.add_parser("call", help="call local API with JSON arguments on stdin (no MCP)")
     call.add_argument("operation", choices=["search", "read", "context", "create", "update", "capture", "project", "handoff",
-                                          "list_notes", "outline", "find_related", "backlinks"])
+                                          "list_notes", "outline", "find_related", "backlinks", "normalize"])
     context = sub.add_parser("context", help="bounded project context for a task")
     context.add_argument("--cwd", default=str(Path.cwd()))
     context.add_argument("--query", default="")
@@ -258,6 +264,9 @@ def main() -> None:
 
     lp = sub.add_parser("lint", help="broken links, orphans, stubs, missing frontmatter")
     lp.add_argument("--json", action="store_true")
+
+    nz = sub.add_parser("normalize", help="backfill frontmatter into plain notes (dry-run unless --apply)")
+    nz.add_argument("--apply", action="store_true", help="write changes and refresh the index")
 
     gp = sub.add_parser("graph", help="export the wiki-link graph")
     gp.add_argument("--export", choices=["csv", "graphml"], default="csv")
@@ -304,7 +313,7 @@ def main() -> None:
     else:
         rc = {"status": _status, "doctor": _doctor, "backends": _backends,
               "config": _config, "reindex": _reindex, "health": _health, "lint": _lint,
-              "graph": _graph, "mcp-config": _mcp_config, "install": _install,
+              "graph": _graph, "mcp-config": _mcp_config, "install": _install, "normalize": _normalize,
               "call": _call, "context": _context, "hook": _hook, "setup": _setup}[a.cmd](a)
     sys.exit(rc)
 

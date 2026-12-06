@@ -232,3 +232,7 @@ class Brain:
             else:
                 body = body.rstrip() + "\n\n" + replacement
         return self.update(file_path, content=body, expected_hash=note["revision"], auto_index=auto_index)
+
+    def normalize(self, apply: bool = False) -> dict:
+        """Backfill frontmatter into plain notes (dry-run by default); apply=True writes."""
+        return self._result(self.ops.normalize_notes(apply=apply))
