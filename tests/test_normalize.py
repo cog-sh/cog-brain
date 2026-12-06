@@ -80,6 +80,17 @@ check("apply: description filled", "description:" in praw)
 res3 = json.loads(operations.normalize_notes(apply=True))
 check("apply: idempotent", res3["changed"] == 0, json.dumps(res3, ensure_ascii=False)[:120])
 
+# nothing inferable (heading + code only): not reported, not rewritten; invalid UTF-8: skipped, untouched
+(V / "nonprose.md").write_text("---\ntitle: T\ndate: 2026-01-01\nupdated: 2026-01-01\ntype: zettel\n---\n\n# T\n\n```\ncode\n```\n",
+                               encoding="utf-8")
+(V / "bin.md").write_bytes(b"\xff\xfe\x00no frontmatter\n")
+res4 = json.loads(operations.normalize_notes(apply=True))
+touched = [n["file_path"] for n in res4["notes"]]
+check("non-prose note not reported", "nonprose.md" not in touched, json.dumps(res4, ensure_ascii=False)[:200])
+check("non-prose note untouched", (V / "nonprose.md").read_text(encoding="utf-8").startswith("---\ntitle: T\n"))
+check("invalid UTF-8 skipped", "bin.md" in [s["file_path"] for s in res4["skipped"]], json.dumps(res4["skipped"], ensure_ascii=False))
+check("invalid UTF-8 untouched", (V / "bin.md").read_bytes() == b"\xff\xfe\x00no frontmatter\n")
+
 # malformed untouched
 check("apply: bad untouched",
       (V / "bad.md").read_text(encoding="utf-8") == '---\ntitle: [unclosed\n---\n\nТело.\n')

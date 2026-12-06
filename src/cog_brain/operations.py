@@ -220,30 +220,32 @@ def normalize_notes(apply: bool = False) -> str:
     Existing frontmatter fields, comments and unknown keys are preserved; malformed YAML is
     reported under `skipped`, never rewritten. With apply=True changed notes are written and
     the index is refreshed."""
+    from contextlib import nullcontext
     from cog_brain import frontmatter, indexer, storage
     changed, skipped = [], []
     for p, rel in chunking.iter_notes():
-        raw = p.read_text(encoding="utf-8", errors="replace")
-        try:
-            block, body = frontmatter.split(raw)
-            fm = frontmatter.parse(block)
-        except Exception as e:  # noqa: BLE001
-            skipped.append({"file_path": rel, "reason": f"malformed YAML: {e}"})
-            continue
-        day = date.fromtimestamp(p.stat().st_mtime).isoformat()
-        fills = {"title": chunking.infer_title(body, p.stem),
-                 "description": chunking.infer_description(body),
-                 "date": day, "updated": day, "type": "zettel"}
-        missing = [k for k, v in fills.items() if not str(fm.get(k, "")).strip()]
-        if not missing:
-            continue
-        for k in missing:
-            if fills[k]:
+        # Same per-note lock as update_note: an edit made between read and write is never lost.
+        with storage.note_lock(p) if apply else nullcontext():
+            try:
+                raw = p.read_text(encoding="utf-8")
+                block, body = frontmatter.split(raw)
+                fm = frontmatter.parse(block)
+            except Exception as e:  # noqa: BLE001
+                skipped.append({"file_path": rel, "reason": f"skipped: {e}"})
+                continue
+            day = date.fromtimestamp(p.stat().st_mtime).isoformat()
+            fills = {"title": chunking.infer_title(body, p.stem),
+                     "description": chunking.infer_description(body),
+                     "date": day, "updated": day, "type": "zettel"}
+            missing = [k for k, v in fills.items() if v and not str(fm.get(k, "")).strip()]
+            if not missing:
+                continue
+            for k in missing:
                 fm[k] = fills[k]
-        text = frontmatter.dump(fm) + ("\n\n" + body.lstrip("\n") if body.strip() else "\n")
-        changed.append({"file_path": rel, "fills": [k for k in missing if fills[k]]})
-        if apply:
-            storage.atomic_write(p, text)
+            text = frontmatter.dump(fm) + ("\n\n" + body.lstrip("\n") if body.strip() else "\n")
+            changed.append({"file_path": rel, "fills": missing})
+            if apply:
+                storage.atomic_write(p, text)
     if apply and changed:
         print(indexer.run(), file=sys.stderr)
     return json.dumps({"applied": apply, "changed": len(changed), "notes": changed,
