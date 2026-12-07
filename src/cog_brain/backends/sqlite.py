@@ -1,13 +1,14 @@
-"""SQLite backend — the zero-service default.
+"""SQLite backend — the zero-service default, now with dense semantics.
 
-One SQLite file holds both the FTS5 chunk index and the incremental manifest.
-No daemon, no docker, no embedding server: works on a bare machine and scales to
-large vaults. Ranking is BM25 (FTS5) over the stemmed, stopword-free tokens every
-lexical backend shares (``search_text``): chunks holding every query term rank
-first, the best partial matches follow.
+One SQLite file holds the FTS5 chunk index, the incremental manifest, and (when
+``COG_BRAIN_SQLITE_VEC`` is on, the default) a sqlite-vec virtual table of local
+ONNX embeddings. No daemon, no docker, no embedding server: fastembed runs the
+model in-process. Ranking fuses BM25 (FTS5) over the stemmed, stopword-free tokens
+every lexical backend shares (``search_text``) with dense cosine KNN, by
+reciprocal-rank fusion — the same ``fuse`` the Qdrant backend reports, so hits
+carry ``lexical_rank``, ``dense_rank`` and ``via`` like everywhere else.
 
-Optional vector recall is an explicit extension point (``COG_BRAIN_SQLITE_VEC``)
-to be layered on top of the same table; today BM25 is the whole story.
+Set ``COG_BRAIN_SQLITE_VEC=false`` for BM25-only behaviour (the pre-0.3 default).
 """
 from __future__ import annotations
 
@@ -18,13 +19,56 @@ import time
 from pathlib import Path
 
 from cog_brain import chunking, config, search_text
-from cog_brain.backends.base import Hit
+from cog_brain.backends.base import Hit, fuse
 from cog_brain.manifest import file_hash, snapshot_status
 
 NAME = "sqlite"
 _CHUNKS = ("CREATE VIRTUAL TABLE IF NOT EXISTS chunks USING fts5("
            "rel_path UNINDEXED, tags UNINDEXED, note_title UNINDEXED, heading_path UNINDEXED, "
            "text UNINDEXED, tokens, tokenize='unicode61')")
+
+_EMBED_BATCH = 16
+
+
+def _load_vec(con: sqlite3.Connection):
+    """Load the sqlite-vec extension into ``con``; None when it is unavailable."""
+    try:
+        import sqlite_vec
+    except ImportError:
+        return None
+    try:
+        con.enable_load_extension(True)
+        sqlite_vec.load(con)
+        con.enable_load_extension(False)
+        return con
+    except (AttributeError, sqlite3.OperationalError):
+        return None
+
+
+class _Embedder:
+    """Lazy fastembed model; one instance per process, shared by every backend."""
+
+    _model = None
+    _failed = False
+
+    @classmethod
+    def get(cls):
+        if cls._model is not None or cls._failed:
+            return cls._model
+        try:
+            from fastembed import TextEmbedding
+            cls._model = TextEmbedding(config.EMBED_MODEL_FASTEMBED)
+        except Exception as e:  # noqa: BLE001 — a broken model must not break lexical search
+            print(f"  fastembed unavailable ({e}); dense recall off", file=sys.stderr)
+            cls._failed = True
+        return cls._model
+
+    @classmethod
+    def embed(cls, texts: list[str]) -> list[list[float]]:
+        model = cls.get()
+        if model is None:
+            return []
+        return [list(map(float, v)) for v in model.embed(texts, batch_size=_EMBED_BATCH)]
 
 
 class SqliteBackend:
@@ -40,6 +84,9 @@ class SqliteBackend:
         self.con.execute("CREATE TABLE IF NOT EXISTS snapshots (rel_path TEXT PRIMARY KEY, raw_hash TEXT)")
         self.con.execute("CREATE TABLE IF NOT EXISTS failures (rel_path TEXT PRIMARY KEY, error TEXT)")
         self.con.commit()
+        self._vec = _load_vec(self.con) if config.SQLITE_VEC else None
+        self._dims: int | None = None
+        self._ensure_vec()
         self._ensure_chunks()
 
     def _ensure_chunks(self) -> None:
@@ -59,10 +106,37 @@ class SqliteBackend:
         if rebuild:
             self.sync()
 
+    def _ensure_vec(self) -> None:
+        """Create the vector table once the embedding dimension is known. A stale
+        dimension (model changed) drops and rebuilds; embeddings are cheap locally."""
+        if self._vec is None:
+            return
+        model = _Embedder.get()
+        if model is None:
+            return
+        probe = list(model.embed(["dimension probe"]))[0]
+        dims = len(probe)
+        row = self.con.execute("SELECT value FROM meta WHERE key='vec_dims'").fetchone()
+        if row and int(row[0]) != dims:
+            self.con.execute("DROP TABLE IF EXISTS vec_chunks")
+            self.con.execute("DELETE FROM meta WHERE key='vec_model'")
+        self._dims = dims
+        self.con.execute(
+            "CREATE VIRTUAL TABLE IF NOT EXISTS vec_chunks USING vec0("
+            "embedding float[%d], chunk_rowid INTEGER, rel_path TEXT)" % dims)
+        if not self.con.execute("SELECT 1 FROM meta WHERE key='vec_model'").fetchone():
+            self.con.execute("INSERT OR REPLACE INTO meta VALUES ('vec_model', ?)",
+                             (config.EMBED_MODEL_FASTEMBED,))
+        self.con.commit()
+
     # ---------------------------------------------------------------- indexing
 
     def _forget(self, rel: str) -> None:
         self.con.execute("DELETE FROM chunks WHERE rel_path=?", (rel,))
+        if self._vec is not None:
+            self.con.execute(
+                "DELETE FROM vec_chunks WHERE chunk_rowid IN "
+                "(SELECT rowid FROM chunks WHERE rel_path=?)", (rel,))
         self.con.execute("DELETE FROM files WHERE rel_path=?", (rel,))
         self.con.execute("DELETE FROM snapshots WHERE rel_path=?", (rel,))
         self.con.execute("DELETE FROM failures WHERE rel_path=?", (rel,))
@@ -82,6 +156,18 @@ class SqliteBackend:
                         "VALUES (?,?,?,?,?,?)",
                         (rel, "," + ",".join(c["tags"]) + ",", c["note_title"], c["heading_path"],
                          c["embed_text"], " ".join(search_text.tokenize(c["embed_text"]))))
+                if self._vec is not None and self._dims is not None:
+                    vectors = _Embedder.embed([c["embed_text"] for c in chunks])
+                    if len(vectors) == len(chunks):
+                        for (rowid,), vector in zip(
+                                self.con.execute(
+                                    "SELECT rowid FROM chunks WHERE rel_path=? ORDER BY rowid", (rel,)),
+                                vectors):
+                            if len(vector) == self._dims:
+                                import struct
+                                self.con.execute(
+                                    "INSERT INTO vec_chunks(embedding, chunk_rowid, rel_path) VALUES (?,?,?)",
+                                    (struct.pack(f"{self._dims}f", *vector), rowid, rel))
                 self.con.execute("INSERT OR REPLACE INTO files VALUES (?,?)", (rel, h))
             self.con.execute("INSERT OR REPLACE INTO snapshots VALUES (?,?)", (rel, raw_hash))
             self.con.execute("DELETE FROM failures WHERE rel_path=?", (rel,))
@@ -114,14 +200,8 @@ class SqliteBackend:
 
     # ------------------------------------------------------------------ search
 
-    def search(self, query: str, k: int, *, tag: str | None = None,
-               folder: str | None = None, exclude: str | None = None) -> list[Hit]:
-        terms = search_text.terms(query)
-        if not terms:
-            return []
-        sql = ("SELECT rowid, rel_path, note_title, heading_path, text, tokens, bm25(chunks) AS s "
-               "FROM chunks WHERE chunks MATCH ?")
-        args: list = []
+    def _filters(self, tag: str | None, folder: str | None, exclude: str | None) -> tuple[str, list]:
+        sql, args = "", []
         if tag:
             sql += " AND tags LIKE ?"
             args.append(f"%,{tag},%")
@@ -131,6 +211,17 @@ class SqliteBackend:
         if exclude:
             sql += " AND rel_path <> ?"
             args.append(exclude)
+        return sql, args
+
+    def _lexical(self, query_terms: list[str], k: int, tag, folder, exclude) -> list[tuple]:
+        """BM25 rows: [(rowid, rel_path, note_title, heading_path, text, tokens, bm25)]."""
+        terms = search_text.terms(query_terms) if isinstance(query_terms, str) else query_terms
+        if not terms:
+            return []
+        sql = ("SELECT rowid, rel_path, note_title, heading_path, text, tokens, bm25(chunks) AS s "
+               "FROM chunks WHERE chunks MATCH ?")
+        filters, args = self._filters(tag, folder, exclude)
+        sql += filters
 
         def rows(match: str, limit: int) -> list:
             # Equal BM25 scores resolve by note, then chunk (rowid grows with chunk index).
@@ -140,13 +231,76 @@ class SqliteBackend:
         exact = rows(search_text.fts_query(terms, exact=True), k)
         rest: list = []
         if len(terms) > 1 and len(exact) < k:
-            sql += f" AND rowid NOT IN ({','.join('?' * len(exact))})"
-            args += [row[0] for row in exact]
-            rest = rows(search_text.fts_query(terms, exact=False), k - len(exact))
-        return [Hit(payload={"file_path": r[1], "note_title": r[2], "heading_path": r[3], "text": r[4]},
-                    score=round(-r[6], 4), lexical_rank=rank,
-                    matched_terms=search_text.matched(terms, r[5].split()))
-                for rank, r in enumerate([*exact, *rest], 1)]
+            sql2 = sql + f" AND rowid NOT IN ({','.join('?' * len(exact))})"
+            args2 = [*args, *[row[0] for row in exact]]
+            rest = self.con.execute(sql2 + " ORDER BY s, rel_path, rowid LIMIT ?",
+                                    [search_text.fts_query(terms, exact=False), *args2, k - len(exact)]).fetchall()
+        return [*exact, *rest]
+
+    def _dense(self, query: str, k: int, tag, folder, exclude) -> list[tuple]:
+        """Dense KNN rows: [(chunk_rowid, rel_path, note_title, heading_path, text, tokens, distance)]."""
+        if self._vec is None or self._dims is None:
+            return []
+        vectors = _Embedder.embed([query])
+        if not vectors or len(vectors[0]) != self._dims:
+            return []
+        import struct
+        qbytes = struct.pack(f"{self._dims}f", *vectors[0])
+        # sqlite-vec requires LIMIT inside the KNN query itself; over-fetch so filters
+        # can cut without starving the list.
+        limit = max(k * 4, 50)
+        # KNN subquery with LIMIT first, then JOIN + filters outside.
+        sql = ("SELECT k.chunk_rowid, c.rel_path, c.note_title, c.heading_path, c.text, c.tokens, k.distance "
+               "FROM (SELECT chunk_rowid, distance FROM vec_chunks WHERE embedding MATCH ? ORDER BY distance LIMIT ?) k "
+               "JOIN chunks c ON k.chunk_rowid = c.rowid")
+        args: list = [qbytes, limit]
+        where = ""
+        if tag:
+            where += " AND c.tags LIKE ?"
+            args.append(f"%,{tag},%")
+        if folder:
+            where += " AND c.rel_path LIKE ?"
+            args.append(folder.rstrip("/") + "%")
+        if exclude:
+            where += " AND c.rel_path <> ?"
+            args.append(exclude)
+        sql += where + " ORDER BY k.distance"
+        return self.con.execute(sql, args).fetchall()
+
+    def search(self, query: str, k: int, *, tag: str | None = None,
+               folder: str | None = None, exclude: str | None = None) -> list[Hit]:
+        terms = search_text.terms(query)
+        if not terms:
+            # Empty, punctuation-only, or stopword-only: nothing to match or embed.
+            return []
+        lexical_rows = self._lexical(terms, k * 3, tag, folder, exclude)
+        # Dense recall runs alongside BM25 whenever the vector table exists — finding
+        # what BM25 misses is the point. No distance floor: garbage and genuine
+        # paraphrases overlap in distance under the model, so a floor would cost recall.
+        dense_rows = self._dense(query, k * 3, tag, folder, exclude) if self._vec is not None else []
+        if not lexical_rows and not dense_rows:
+            return []
+
+        # Fuse by rowid: a chunk found by both lists gets both ranks.
+        lex_by_rowid = {r[0]: (rank, r) for rank, r in enumerate(lexical_rows, 1)}
+        den_by_rowid = {r[0]: (rank, r) for rank, r in enumerate(dense_rows, 1)}
+        all_rowids = set(lex_by_rowid) | set(den_by_rowid)
+
+        hits: list[Hit] = []
+        for rowid in all_rowids:
+            lex = lex_by_rowid.get(rowid)
+            den = den_by_rowid.get(rowid)
+            source = (lex or den)[1]
+            matched = search_text.matched(terms, source[5].split()) if terms else []
+            hits.append(Hit(
+                payload={"file_path": source[1], "note_title": source[2],
+                         "heading_path": source[3], "text": source[4]},
+                score=round(fuse(lex[0] if lex else None, den[0] if den else None), 4),
+                lexical_rank=lex[0] if lex else None,
+                dense_rank=den[0] if den else None,
+                matched_terms=matched))
+        hits.sort(key=lambda h: (-h.fused_score, h.payload["file_path"], h.payload.get("idx", 0)))
+        return hits[:k]
 
     # ------------------------------------------------------------------- state
 
@@ -163,6 +317,8 @@ class SqliteBackend:
 
     def reset(self) -> None:
         self.con.execute("DELETE FROM chunks")
+        if self._vec is not None:
+            self.con.execute("DELETE FROM vec_chunks")
         self.con.execute("DELETE FROM files")
         self.con.execute("DELETE FROM meta")
         self.con.execute("DELETE FROM snapshots")
@@ -171,5 +327,6 @@ class SqliteBackend:
 
     def health(self) -> dict:
         return {"backend": NAME, "db": str(self.path), "chunks": self.count(),
+                "dense": self._vec is not None and self._dims is not None,
                 "infra": "none", **{k: v for k, v in self.status().items()
                                     if k in ("notes_on_disk", "notes_indexed", "last_run")}}

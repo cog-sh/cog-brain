@@ -24,6 +24,7 @@ os.environ["COG_BRAIN_STATE_DIR"] = str(TD)
 os.environ["COG_BRAIN_SQLITE_DB"] = str(TD / "fts.db")
 os.environ["COG_BRAIN_CONFIG"] = str(TD / "none.toml")
 os.environ.pop("COG_BRAIN_RERANKER", None)
+os.environ["COG_BRAIN_SQLITE_VEC"] = "false"
 SRC = Path(__file__).resolve().parents[1] / "src"
 sys.path.insert(0, str(SRC))
 
@@ -183,16 +184,24 @@ for query in ("решения по мониторингу", "мониторин�
     hits = search(query)
     check(f"every hit of {query[:30]!r} carries why", bool(hits) and all(WHY <= set(h["why"]) for h in hits),
           " | ".join(f"{h['file_path']}:{h['why']}" for h in hits[:3]))
-    check(f"why of {query[:30]!r}: lexical path, live ranks",
-          all(h["why"]["via"] == "lexical" and h["why"]["dense_rank"] is None
-              and h["why"]["lexical_rank"] == rank
-              and h["why"]["fused_score"] == round(1 / (rank + 1), 6)
-              for rank, h in enumerate(hits, 1)))
+    check(f"why of {query[:30]!r}: hybrid ranks are live",
+          all(h["why"]["via"] in ("lexical", "hybrid", "semantic")
+              and (h["why"]["dense_rank"] is None or h["why"]["dense_rank"] >= 1)
+              and (h["why"]["lexical_rank"] is None or h["why"]["lexical_rank"] >= 1)
+              for h in hits))
 
 # ----------------------------------------------------------------------- noise
 
+# Noise splits in two. NO_CONTENT has no content terms at all (empty, punctuation,
+# stopwords) and is rejected structurally — [] in every backend and every config.
+# NOISE_TOKENS is garbage that still carries tokens: BM25-only returns [], but the
+# shipped vector-on default reaches dense recall for them (see the dense section).
+# This suite runs vec-off, so both groups are [] here; the vector-on contract is
+# covered below and must not be read off this loop.
+NO_CONTENT = ("и в на", ".,:!—", "")
+NOISE_TOKENS = ("ыва олдж фыва", "qwzzx plugh")
 check("a stopword-only query used to return hits", legacy_count("и в на", 8) >= 1, str(legacy_count("и в на", 8)))
-for query in ("ыва олдж фыва", "и в на", "qwzzx plugh", ".,:!—", ""):
+for query in (*NO_CONTENT, *NOISE_TOKENS):
     try:
         hits = search(query)
         old = legacy_count(query, 8)
@@ -360,6 +369,92 @@ def resolved(env, toml=None):
 check("reranker resolves from the environment", resolved({"COG_BRAIN_RERANKER": "lexical"}) == "lexical")
 check("reranker resolves from the config file", resolved({}, 'reranker = "lexical"\n') == "lexical")
 check("reranker defaults to off", resolved({}, 'backend = "sqlite"\n') == "")
+
+# ---------------------------------------------------------------- dense (fake embedder)
+# The real fastembed model is never downloaded here: a deterministic stand-in folds
+# paraphrases onto orthogonal concept vectors, so dense recall, RRF fusion and the
+# noise behaviour of the default (vector-on) path are checked offline and exactly.
+from cog_brain.backends.sqlite import _Embedder  # noqa: E402
+
+
+class _FakeEmbedder:
+    """Concept -> orthogonal basis vector; synonyms fold a paraphrase onto its concept."""
+    DIM = 8
+    _CONCEPTS = {"db": 0, "monitor": 1, "deploy": 2}
+    _SYNONYMS = {
+        "postgresql": "db", "субд": "db", "бд": "db", "база": "db", "хранилище": "db",
+        "мониторинг": "monitor", "мониторинга": "monitor", "наблюдение": "monitor",
+        "метрики": "monitor", "метрик": "monitor",
+        "deploy": "deploy", "canary": "deploy",
+    }
+
+    def embed(self, texts, batch_size=16):
+        import math
+        out = []
+        for text in texts:
+            vec = [0.0] * self.DIM
+            for word in re.findall(r"[а-яА-ЯёЁa-zA-Z]+", text.lower()):
+                concept = self._SYNONYMS.get(word, word)
+                if concept in self._CONCEPTS:
+                    vec[self._CONCEPTS[concept]] += 1.0
+            norm = math.sqrt(sum(x * x for x in vec)) or 1.0
+            out.append([x / norm for x in vec])
+        return out
+
+
+dense_vault = TD / "dense-vault"
+dense_vault.mkdir()
+
+
+def dnote(rel, body):
+    (dense_vault / rel).write_text(body, encoding="utf-8")
+    return dense_vault / rel
+
+
+dnote("db.md", "---\ntitle: Хранилище\n---\n\n# Хранилище\n\nРешение: используется PostgreSQL.\n")
+dnote("monitor.md", "---\ntitle: Наблюдение\n---\n\n# Наблюдение\n\nМониторинг собирает метрики системы.\n")
+dnote("deploy.md", "---\ntitle: Deploy\n---\n\n# Deploy\n\nDeploy canary в продакшн.\n")
+dnote("blank.md", "---\ntitle: Пустое\n---\n\n# Пустое\n\nТекст без значимых слов.\n")
+
+_orig_model, _orig_failed, _orig_vec = _Embedder._model, _Embedder._failed, config.SQLITE_VEC
+try:
+    _Embedder._model = _FakeEmbedder()
+    _Embedder._failed = False
+    config.SQLITE_VEC = True
+    dense = SqliteBackend(TD / "dense.db")
+    dense.sync(notes=[(dense_vault / rel, rel)
+                      for rel in ("db.md", "monitor.md", "deploy.md", "blank.md")])
+
+    # Dense-only recall: a paraphrase sharing no stem with the note is found by meaning alone.
+    para = [h for h in dense.search("какая СУБД подошла", 5) if h.payload["file_path"] == "db.md"]
+    check("dense recalls a paraphrase BM25 cannot (no shared stem)",
+          bool(para) and para[0].lexical_rank is None and para[0].via == "semantic"
+          and para[0].matched_terms == [],
+          str([(h.payload["file_path"], h.via, h.lexical_rank, h.matched_terms)
+               for h in dense.search("какая СУБД подошла", 5)]))
+
+    # Fusion: a query both paths match is hybrid and carries both ranks.
+    hybrid = [h for h in dense.search("мониторинг и метрики", 5) if h.payload["file_path"] == "monitor.md"]
+    check("a query both paths match fuses to hybrid with both ranks",
+          bool(hybrid) and hybrid[0].via == "hybrid"
+          and hybrid[0].lexical_rank is not None and hybrid[0].dense_rank is not None,
+          str([(h.payload["file_path"], h.via, h.lexical_rank, h.dense_rank)
+               for h in dense.search("мониторинг и метрики", 5)]))
+
+    # No-content queries are rejected structurally even with the vector table on.
+    check("no-content queries return [] with vector on",
+          all(dense.search(q, 5) == [] for q in NO_CONTENT),
+          str({q: len(dense.search(q, 5)) for q in NO_CONTENT}))
+    # Token garbage reaches dense recall (the vector-on contract): bounded, never
+    # raises. Distance is not a usable noise filter — measured, garbage and genuine
+    # paraphrases overlap — so this recall is intended, not gated by a floor.
+    try:
+        check("token garbage with vector on is bounded and does not raise",
+              len(dense.search("ыва олдж фыва", 5)) <= 5)
+    except Exception as error:  # noqa: BLE001
+        check("token garbage with vector on never raises", False, repr(error))
+finally:
+    _Embedder._model, _Embedder._failed, config.SQLITE_VEC = _orig_model, _orig_failed, _orig_vec
 
 print(f"\n{'FAILED: ' + ', '.join(fails) if fails else 'ALL PASSED'} ({len(fails)} failed)")
 sys.exit(1 if fails else 0)

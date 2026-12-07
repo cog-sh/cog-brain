@@ -41,6 +41,8 @@ _KEYS = {
     "embed_model": "COG_BRAIN_EMBED_MODEL",
     "collection": "COG_BRAIN_COLLECTION",
     "reranker": "COG_BRAIN_RERANKER",
+    "sqlite_vec": "COG_BRAIN_SQLITE_VEC",
+    "embed_model_fastembed": "COG_BRAIN_EMBED_MODEL_FASTEMBED",
 }
 
 
@@ -90,6 +92,8 @@ OLLAMA = _get("ollama", "http://127.0.0.1:11434/api/embed")
 EMBED_MODEL = _get("embed_model", "qwen3-embedding:0.6b")
 COLLECTION = _get("collection", "cog_brain")
 RERANKER = _get("reranker", "")
+SQLITE_VEC = _get("sqlite_vec", "true").lower() in ("true", "1", "yes")
+EMBED_MODEL_FASTEMBED = _get("embed_model_fastembed", "sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2")
 
 
 def describe() -> dict:
@@ -101,6 +105,7 @@ def describe() -> dict:
             "vault": str(VAULT), "state_dir": str(STATE_DIR), "backend": BACKEND,
             "sqlite_db": str(SQLITE_PATH), "qdrant_url": QDRANT_URL, "ollama": OLLAMA,
             "embed_model": EMBED_MODEL, "collection": COLLECTION, "reranker": RERANKER,
+            "sqlite_vec": SQLITE_VEC, "embed_model_fastembed": EMBED_MODEL_FASTEMBED,
         },
         "sources": _SOURCES,
     }
