@@ -3,11 +3,12 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import subprocess
 from datetime import datetime
 from pathlib import Path
 
-from cog_brain import chunking, config, frontmatter, storage
+from cog_brain import chunking, config, errors, frontmatter, storage
 
 
 def project_root(cwd: str | Path) -> Path:
@@ -23,6 +24,23 @@ def project_root(cwd: str | Path) -> Path:
     return cwd
 
 
+# The smallest `max_tokens` the minimal context packet always fits.
+MIN_TOKENS = 64
+
+
+def estimate_tokens(text: str) -> int:
+    """Tokenizer-independent estimate: Cyrillic runs ~2.2 characters per token, the rest ~4."""
+    cyrillic = sum("\u0400" <= char <= "\u052f" for char in text)
+    return math.ceil(cyrillic / 2.2 + (len(text) - cyrillic) / 4)
+
+
+def call_operation(name: str, *args, **kwargs) -> str:
+    """Run an operation by name; one this build lacks is reported, not raised."""
+    from cog_brain import operations
+    operation = getattr(operations, name, None)
+    return operation(*args, **kwargs) if operation else "error: not available in this build"
+
+
 class Brain:
     """Use configured vault/backend; every write shares the server's guards.
 
@@ -33,23 +51,32 @@ class Brain:
     def __init__(self):
         from cog_brain import operations
         self.ops = operations
+        self._error_code: str | None = None
 
-    @staticmethod
-    def _result(text: str):
-        if text.startswith(("error:", "not found:")):
-            raise ValueError(text)
+    def last_error_code(self) -> str | None:
+        """Code of the most recent error string a call raised (`errors.CODES`); None when no
+        call raised one or it has no code."""
+        return self._error_code
+
+    def _fail(self, text: str):
+        self._error_code = errors.code_of(text)
+        raise ValueError(text)
+
+    def _result(self, text: str):
+        if errors.is_error(text):
+            self._fail(text)
         return json.loads(text)
 
     def read(self, file_path: str, *, section: str | None = None,
              max_chars: int = 8000) -> dict:
         path, error = self.ops.load_note(file_path)
         if error:
-            raise ValueError(error)
+            self._fail(error)
         raw = path.read_text(encoding="utf-8")
         fm = frontmatter.parse(frontmatter.split(raw)[0])
         text = self.ops.section_text(raw, section) if section else raw
         if not 1 <= max_chars <= 100_000:
-            raise ValueError("max_chars must be 1..100000")
+            self._fail("max_chars must be 1..100000")
         return {"file_path": path.relative_to(config.VAULT).as_posix(),
                 "title": str(fm.get("title", path.stem)), "text": text[:max_chars],
                 "truncated": len(text) > max_chars, "revision": storage.revision(raw),
@@ -75,14 +102,14 @@ class Brain:
                 cards.append({"file_path": rel, "project": str(fm.get("project") or path.stem),
                               "body": body})
         if len(cards) > 1:
-            raise ValueError("ambiguous project: multiple cards match; specify the exact file_path")
+            self._fail("ambiguous project: multiple cards match; specify the exact file_path")
         return cards[0] if cards else {"project": project or (root.name if root else ""),
                                      "file_path": None, "body": ""}
 
     def search(self, query: str, *, project: str | None = None, limit: int = 5,
                max_chars: int = 8000, lexical: bool = False) -> dict:
         if not 1 <= limit <= 50 or not 1 <= max_chars <= 100_000:
-            raise ValueError("limit must be 1..50; max_chars must be 1..100000")
+            self._fail("limit must be 1..50; max_chars must be 1..100000")
         from cog_brain.backends.markdown import MarkdownBackend
         backend = MarkdownBackend() if lexical else self.ops.backend
         status = backend.status()
@@ -122,14 +149,20 @@ class Brain:
 
     def context(self, *, project: str | None = None, query: str = "",
                 cwd: str | Path | None = None, budget: int = 2000,
-                lexical: bool = False) -> dict:
+                lexical: bool = False, max_tokens: int | None = None) -> dict:
         """Bound the complete serialized packet in characters, including metadata.
 
         This is an output ceiling, not a tokenizer-dependent token count.
         Lifecycle integrations use lexical=True to avoid network startup delays.
-        """
+
+        `max_tokens` adds the same ceiling in estimated tokens (`estimate_tokens`). Notes are
+        ranked, the project card above them; what does not fit is cut from the bottom. Notes
+        cut are named under `dropped` in rank order, so `notes + dropped` is the whole ranking;
+        the card is cut only after every note is dropped."""
         if not 512 <= budget <= 16_000:
-            raise ValueError("budget must be 512..16000")
+            self._fail("budget must be 512..16000")
+        if max_tokens is not None and max_tokens < MIN_TOKENS:
+            self._fail(f"max_tokens must be at least {MIN_TOKENS}")
         card = self._project(project, cwd)
         result = {"project": card["project"], "card": None, "notes": [], "warnings": []}
         if card["file_path"]:
@@ -150,9 +183,15 @@ class Brain:
                                    ("backend", "state", "last_run", "stale_count")}
             except Exception as error:
                 result["warnings"].append(f"Retrieval unavailable: {type(error).__name__}")
-        while len(json.dumps(result, ensure_ascii=False)) > budget:
+        if max_tokens is not None:
+            result["dropped"] = []
+        while (len(json.dumps(result, ensure_ascii=False)) > budget
+               or (max_tokens is not None and self._token_cost(result) > max_tokens)):
             if result["notes"]:
-                result["notes"].pop()
+                lost = result["notes"].pop()
+                if max_tokens is not None:
+                    result["dropped"].insert(0, {key: lost[key] for key in
+                                                  ("file_path", "title", "heading_path", "score") if key in lost})
             elif result["card"] and result["card"]["text"]:
                 result["card"]["text"] = result["card"]["text"][:len(result["card"]["text"]) // 2]
                 result["card"]["truncated"] = True
@@ -160,12 +199,27 @@ class Brain:
                 return {"project": card["project"][:100], "warnings": ["Context exceeds budget"]}
         return result
 
+    @staticmethod
+    def _token_cost(result: dict) -> int:
+        """Estimated tokens of the packet, measured per fragment: every text as serialized
+        plus the metadata around the texts. Each part rounds up on its own, so the sum is
+        never below the estimate of the whole packet."""
+        texts = [note["text"] for note in result["notes"]]
+        skeleton = {**result, "notes": [{**note, "text": ""} for note in result["notes"]]}
+        if result["card"]:
+            texts.append(result["card"]["text"])
+            skeleton["card"] = {**result["card"], "text": ""}
+        return (estimate_tokens(json.dumps(skeleton, ensure_ascii=False))
+                + sum(estimate_tokens(json.dumps(text, ensure_ascii=False)) for text in texts))
+
     def create(self, file_path: str, title: str, content: str, **fields) -> dict:
         return self._result(self.ops.write_note(file_path, title, content, **fields))
 
     def list_notes(self, *, tag: str | None = None, folder: str | None = None,
-                   limit: int = 200) -> dict:
-        return self._result(self.ops.list_notes(tag=tag, folder=folder, limit=limit))
+                   limit: int = 200, updated_since: str | None = None,
+                   updated_until: str | None = None, as_of: str | None = None) -> dict:
+        return self._result(self.ops.list_notes(tag=tag, folder=folder, limit=limit, updated_since=updated_since,
+                                                updated_until=updated_until, as_of=as_of))
 
     def outline(self, file_path: str) -> dict:
         return self._result(self.ops.outline(file_path))
@@ -178,7 +232,7 @@ class Brain:
 
     def update(self, file_path: str, **fields) -> dict:
         if fields.get("content") is not None and not fields.get("append") and not fields.get("expected_hash"):
-            raise ValueError("expected_hash from read().revision is required to replace a body")
+            self._fail("expected_hash from read().revision is required to replace a body")
         return self._result(self.ops.update_note(file_path, **fields))
 
     def project(self, file_path: str, title: str, *, cwd: str | Path,
@@ -190,13 +244,13 @@ class Brain:
     def capture(self, content: str, *, source: str = "", event_id: str | None = None) -> dict:
         """Append raw material to today's daily; repeated event IDs are idempotent."""
         if not content.strip() or len(content) > 30_000 or len(source) > 2000:
-            raise ValueError("capture needs 1..30000 characters and a source up to 2000 characters")
+            self._fail("capture needs 1..30000 characters and a source up to 2000 characters")
         now = datetime.now().astimezone()
         key = hashlib.sha256((event_id or (content + source)).encode()).hexdigest()
         path = config.VAULT / "daily" / f"daily-{now.date()}.md"
         resolved = path.resolve()
         if not resolved.is_relative_to(config.VAULT) or resolved.parent != config.VAULT / "daily":
-            raise ValueError("capture path escapes daily directory")
+            self._fail("capture path escapes daily directory")
         marker = f"<!-- cog-brain-event:{key} -->"
         with storage.note_lock(path):
             exists = path.exists()
@@ -218,10 +272,10 @@ class Brain:
         """Update the operational sections of a project card using its revision."""
         note = self.read(file_path, max_chars=100_000)
         if note["truncated"]:
-            raise ValueError("project card exceeds handoff limit")
+            self._fail("project card exceeds handoff limit")
         fm, body = frontmatter.split(note["text"])
         if frontmatter.parse(fm).get("type") != "project":
-            raise ValueError("handoff requires a project card")
+            self._fail("handoff requires a project card")
         import re
         for heading, value in (("Current state", state), ("Next step", next_step),
                                ("Verification", verification), ("Blockers", blockers)):
@@ -236,3 +290,11 @@ class Brain:
     def normalize(self, apply: bool = False) -> dict:
         """Backfill frontmatter into plain notes (dry-run by default); apply=True writes."""
         return self._result(self.ops.normalize_notes(apply=apply))
+
+    def find_similar(self, text: str, k: int = 5) -> dict:
+        """Notes close in meaning to a free text; check one before writing a possible duplicate."""
+        return self._result(call_operation("find_similar", text, k=k))
+
+    def promote_daily(self, day: str | None = None, apply: bool = False) -> dict:
+        """Move one day's raw captures into durable notes; dry-run unless apply=True."""
+        return self._result(call_operation("promote_daily", day=day, apply=apply))

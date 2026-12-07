@@ -76,11 +76,15 @@ JSON
 ```
 
 Operations: `search`, `read`, `context`, `create`, `update`, `capture`, `project`,
-`handoff`, `list_notes`, `outline`, `find_related`, `backlinks`. Arguments are JSON
-objects on stdin; results are JSON. See the [shared skill](../src/cog_brain/assets/SKILL.md)
+`handoff`, `list_notes`, `outline`, `find_related`, `backlinks`, `normalize`,
+`find_similar`, `promote_daily`. Arguments are JSON objects on stdin; results
+are JSON. A rejected call adds a stable `code` (`E_*`, see `errors.py`) next to the
+unchanged error text. See the [shared skill](../src/cog_brain/assets/SKILL.md)
 for signatures and examples.
 
-The `context --budget` option bounds serialized characters, not measured tokens.
+The `context --budget` option bounds serialized characters. `--max-tokens`
+additionally bounds an estimated token count (Cyrillic / 2.2, the rest / 4) and
+reports the notes it dropped.
 Automatic context uses local lexical retrieval regardless of the configured
 backend. Full-body `Brain.update()` requires `expected_hash` from the actual
 `Brain.read()` result; append is serialized between cog-brain processes. External

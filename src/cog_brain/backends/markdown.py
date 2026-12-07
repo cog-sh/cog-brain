@@ -1,29 +1,25 @@
 """Zero-infrastructure backend: lexical BM25 straight off the filesystem.
 
 No daemon, no index file, no embeddings — it tokenizes the vault on demand and
-ranks by BM25. Ships so the product works on a bare machine (`COG_BRAIN_BACKEND=markdown`)
-and as the fallback when the vector stack is down. Quality is lexical, not
-semantic; use `qdrant` when you want embeddings.
+ranks by BM25 over the same stemmed tokens every lexical backend shares
+(``search_text``); chunks holding every query term rank first. Ships so the
+product works on a bare machine (`COG_BRAIN_BACKEND=markdown`) and as the fallback
+when the vector stack is down. Quality is lexical, not semantic; use `qdrant` when
+you want embeddings.
 """
 from __future__ import annotations
 
 import math
-import re
 import time
 from collections import Counter
 
-from cog_brain import chunking
+from cog_brain import chunking, search_text
 from cog_brain.backends.base import Hit
 
 NAME = "markdown"
-_TOKEN = re.compile(r"[0-9A-Za-zА-Яа-яЁё_]+")
 _K1, _B = 1.5, 0.75
 _TTL = 2.0  # seconds; vault scan cache
 _CACHE: dict = {"at": 0.0, "chunks": [], "df": Counter(), "avg": 1.0, "n": 0, "errors": {}}
-
-
-def _tokens(text: str) -> list[str]:
-    return [t.lower() for t in _TOKEN.findall(text)]
 
 
 def _load() -> dict:
@@ -39,7 +35,7 @@ def _load() -> dict:
             errors[rel] = str(error)
             continue
         for c in records:
-            toks = _tokens(c["embed_text"])
+            toks = search_text.tokenize(c["embed_text"])
             c["_tf"], c["_len"] = Counter(toks), len(toks)
             chunks.append(c)
     df: Counter = Counter()
@@ -65,12 +61,13 @@ class MarkdownBackend:
 
     def search(self, query: str, k: int, *, tag: str | None = None,
                folder: str | None = None, exclude: str | None = None) -> list[Hit]:
-        qtf = Counter(_tokens(query))
-        if not qtf:
+        terms = search_text.terms(query)
+        if not terms:
             return []
+        qtf = Counter(terms)
         cache = _load()
         n, df, avg = cache["n"], cache["df"], cache["avg"]
-        scored: list[tuple[float, dict]] = []
+        scored: list[tuple[bool, float, dict, list]] = []
         for c in cache["chunks"]:
             if exclude and c["rel_path"] == exclude:
                 continue
@@ -78,19 +75,19 @@ class MarkdownBackend:
                 continue
             if folder and not c["rel_path"].startswith(folder.rstrip("/")):
                 continue
-            s = self._score(qtf, c, df, n, avg)
-            if s > 0:
-                scored.append((s, c))
-        scored.sort(key=lambda x: x[0], reverse=True)
-        return [
-            Hit(payload={
+            found = search_text.matched(terms, c["_tf"])
+            if found:
+                scored.append((len(found) == len(terms), self._score(qtf, c, df, n, avg), c, found))
+        scored.sort(key=lambda item: (not item[0], -item[1], item[2]["rel_path"], item[2]["idx"]))
+        hits = []
+        for rank, (_, s, c, found) in enumerate(scored[:k], 1):
+            hits.append(Hit(payload={
                 "file_path": c["rel_path"], "note_title": c["note_title"],
                 "heading_path": c["heading_path"], "text": c["text"],
                 "tags": c["tags"], "aliases": c["aliases"], "links": c["links"],
                 "type": c["type"], "status": c["status"], "mtime": c["mtime"],
-            }, score=round(s, 4))
-            for s, c in scored[:k]
-        ]
+            }, score=round(s, 4), lexical_rank=rank, matched_terms=found))
+        return hits
 
     def count(self) -> int:
         return _load()["n"]

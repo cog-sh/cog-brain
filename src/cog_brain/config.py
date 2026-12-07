@@ -19,6 +19,7 @@ qdrant_url = "http://127.0.0.1:6333"
 ollama     = "http://127.0.0.1:11434/api/embed"
 embed_model = "qwen3-embedding:0.6b"
 collection = "cog_brain"
+reranker   = "lexical"        # off (default) | lexical: rerank semantic_search hits
 ```
 """
 from __future__ import annotations
@@ -39,6 +40,7 @@ _KEYS = {
     "ollama": "COG_BRAIN_OLLAMA",
     "embed_model": "COG_BRAIN_EMBED_MODEL",
     "collection": "COG_BRAIN_COLLECTION",
+    "reranker": "COG_BRAIN_RERANKER",
 }
 
 
@@ -87,6 +89,7 @@ QDRANT_URL = _get("qdrant_url", "http://127.0.0.1:6333")
 OLLAMA = _get("ollama", "http://127.0.0.1:11434/api/embed")
 EMBED_MODEL = _get("embed_model", "qwen3-embedding:0.6b")
 COLLECTION = _get("collection", "cog_brain")
+RERANKER = _get("reranker", "")
 
 
 def describe() -> dict:
@@ -97,7 +100,7 @@ def describe() -> dict:
         "resolved": {
             "vault": str(VAULT), "state_dir": str(STATE_DIR), "backend": BACKEND,
             "sqlite_db": str(SQLITE_PATH), "qdrant_url": QDRANT_URL, "ollama": OLLAMA,
-            "embed_model": EMBED_MODEL, "collection": COLLECTION,
+            "embed_model": EMBED_MODEL, "collection": COLLECTION, "reranker": RERANKER,
         },
         "sources": _SOURCES,
     }

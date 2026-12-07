@@ -1,18 +1,20 @@
 """Operator CLI for cog-brain.
 
 The MCP server (``cog-brain``) is what agents call; this is for humans at a
-shell: inspect index health, diagnose, pick a backend, reindex, and trace a
-retrieval query. Nothing here mutates the vault except `normalize --apply`.
+shell: inspect index health, diagnose, pick a backend, reindex, trace a
+retrieval query, check for near-duplicates, promote daily captures and run the
+retrieval eval. Nothing here mutates the vault except `normalize --apply` and `promote --apply`.
 """
 from __future__ import annotations
 
 import argparse
 import json
 import os
+import subprocess
 import sys
 from pathlib import Path
 
-from cog_brain import chunking, config
+from cog_brain import chunking, config, errors
 from cog_brain.backends import available, get_backend
 
 
@@ -185,30 +187,62 @@ def _config(args) -> int:
 
 def _call(args) -> int:
     from cog_brain import Brain
+    brain = Brain()
     try:
         fields = json.load(sys.stdin)
         if not isinstance(fields, dict):
             raise ValueError("arguments must be a JSON object")
-        result = getattr(Brain(), args.operation)(**fields)
+        result = getattr(brain, args.operation)(**fields)
         print(json.dumps(result, ensure_ascii=False, default=str))
         return 0
     except Exception as error:
-        print(json.dumps({"error": str(error)}, ensure_ascii=False))
+        failure = {"error": str(error)}
+        if brain.last_error_code():
+            failure["code"] = brain.last_error_code()
+        print(json.dumps(failure, ensure_ascii=False))
         return 1
 
 
 def _context(args) -> int:
     from cog_brain import Brain
     result = Brain().context(cwd=args.cwd, query=args.query, project=args.project,
-                             budget=args.budget, lexical=args.lexical)
+                             budget=args.budget, lexical=args.lexical, max_tokens=args.max_tokens)
     print(json.dumps(result, ensure_ascii=False))
     return 0
 
 
 def _hook(args) -> int:
     from cog_brain.integration import run_hook
-    run_hook(args.harness)
+    run_hook(args.harness, max_tokens=args.max_tokens)
     return 0
+
+
+def _print(text: str) -> int:
+    """Print an operation's JSON, or its error text with a non-zero exit."""
+    print(text)
+    return 1 if errors.is_error(text) else 0
+
+
+def _promote(args) -> int:
+    from cog_brain.api import call_operation
+    return _print(call_operation("promote_daily", day=args.day, apply=args.apply))
+
+
+def _find_similar(args) -> int:
+    from cog_brain.api import call_operation
+    return _print(call_operation("find_similar", args.text, k=args.k))
+
+
+def _eval(args, forwarded: list[str]) -> int:
+    repo = Path(__file__).resolve().parents[2]
+    harness = repo / "tests" / "eval_recall.py"
+    if not harness.is_file():
+        print("error: eval harness not found")
+        return 1
+    # A fresh interpreter: config is frozen at import, so --vault/--backend would be
+    # silently ignored by a process that already imported cog_brain.config.
+    env = dict(os.environ, COG_BRAIN_BACKEND=args.backend) if args.backend else None
+    return subprocess.run([sys.executable, str(harness), *forwarded], cwd=repo, env=env).returncode
 
 
 def _setup(args) -> int:
@@ -238,15 +272,31 @@ def main() -> None:
 
     call = sub.add_parser("call", help="call local API with JSON arguments on stdin (no MCP)")
     call.add_argument("operation", choices=["search", "read", "context", "create", "update", "capture", "project", "handoff",
-                                          "list_notes", "outline", "find_related", "backlinks", "normalize"])
+                                          "list_notes", "outline", "find_related", "backlinks", "normalize",
+                                          "find_similar", "promote_daily"])
     context = sub.add_parser("context", help="bounded project context for a task")
     context.add_argument("--cwd", default=str(Path.cwd()))
     context.add_argument("--query", default="")
     context.add_argument("--project")
     context.add_argument("--budget", type=int, default=6000, help="maximum serialized characters")
     context.add_argument("--lexical", action="store_true", help="local retrieval without network services")
+    context.add_argument("--max-tokens", type=int,
+                         help="also bound the packet in estimated tokens; notes that do not fit are listed under 'dropped'")
     hook = sub.add_parser("hook", help="read a lifecycle event JSON on stdin and emit context")
     hook.add_argument("--harness", choices=["codex", "omp", "pi", "claude-code", "gemini-cli", "cursor", "opencode"], required=True)
+    hook.add_argument("--max-tokens", type=int, help="also bound the packet in estimated tokens")
+
+    pr = sub.add_parser("promote", help="move one day's raw captures into durable notes (dry-run unless --apply)")
+    pr.add_argument("--day", help="capture day to promote, YYYY-MM-DD (default: yesterday)")
+    pr.add_argument("--apply", action="store_true", help="write the notes and refresh the index")
+
+    fs = sub.add_parser("find-similar", help="notes close to a text; check before writing a duplicate")
+    fs.add_argument("text")
+    fs.add_argument("--k", type=int, default=5, help="how many candidates to return")
+
+    ev = sub.add_parser("eval", help="run the retrieval eval harness (tests/eval_recall.py)")
+    ev.add_argument("args", nargs=argparse.REMAINDER, metavar="HARNESS_ARGS",
+                    help="passed to the harness, e.g. --vault PATH --backend sqlite")
 
     setup = sub.add_parser("setup", help="configure the vault and bootstrap optional Qdrant/Ollama services")
     setup.add_argument("--backend", dest="setup_backend", choices=["sqlite", "markdown", "qdrant"], default="sqlite")
@@ -303,17 +353,24 @@ def main() -> None:
     ins.add_argument("--source")
     ins.add_argument("--env", action="append", default=[], help="K=V, repeatable")
 
-    a = ap.parse_args()
+    # `eval` hands its flags to the harness, which decides what they mean; every other
+    # command still rejects arguments it does not know.
+    a, extra = ap.parse_known_args()
+    if extra and a.cmd != "eval":
+        ap.error(f"unrecognized arguments: {' '.join(extra)}")
     if a.backend:
         config.BACKEND = a.backend
     if a.cmd == "inspect":
         rc = {"chunks": _inspect_chunks, "query": _inspect_query}[a.what](a)
     elif a.cmd == "ingest":
         rc = _ingest(a)
+    elif a.cmd == "eval":
+        rc = _eval(a, extra + a.args)
     else:
         rc = {"status": _status, "doctor": _doctor, "backends": _backends,
               "config": _config, "reindex": _reindex, "health": _health, "lint": _lint,
               "graph": _graph, "mcp-config": _mcp_config, "install": _install, "normalize": _normalize,
+              "promote": _promote, "find-similar": _find_similar,
               "call": _call, "context": _context, "hook": _hook, "setup": _setup}[a.cmd](a)
     sys.exit(rc)
 

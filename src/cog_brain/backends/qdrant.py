@@ -2,6 +2,11 @@
 
 The high-quality option. Needs a Qdrant endpoint and an Ollama-compatible
 embedding endpoint (see ``config``). Owns its own manifest (``config.DB``).
+
+The sparse side is BM25 over the stemmed tokens every lexical backend shares
+(``search_text``); the server's IDF modifier supplies the IDF term. Fusion is
+Qdrant's RRF, applied client-side to the two rank lists so every hit can report
+both of its ranks.
 """
 from __future__ import annotations
 
@@ -11,12 +16,11 @@ import time
 import uuid
 
 import requests
-from fastembed import SparseTextEmbedding
 from qdrant_client import QdrantClient, models
 
-from cog_brain import chunking, config
-from cog_brain.backends.base import Hit
-from cog_brain.manifest import Manifest, iso, staleness, file_hash
+from cog_brain import chunking, config, search_text
+from cog_brain.backends.base import Hit, fuse
+from cog_brain.manifest import Manifest, file_hash
 
 NAME = "qdrant"
 DIMS = 1024
@@ -25,12 +29,21 @@ QUERY_PREFIX = (
 )
 
 
+def _note_key(point) -> tuple:
+    """(note path, chunk index): the fixed order of equally scored points."""
+    return point.payload.get("file_path") or "", point.payload.get("idx") or 0
+
+
+def _stable(point) -> tuple:
+    """Server score first, ties broken by note, then chunk."""
+    return -point.score, _note_key(point)
+
+
 class QdrantBackend:
     name = NAME
 
     def __init__(self) -> None:
         self._client: QdrantClient | None = None
-        self._sparse_model = None
         self._manifest = Manifest(config.DB)
 
     @property
@@ -66,13 +79,9 @@ class QdrantBackend:
         return r.json()["embeddings"][0]
 
     def _sparse(self, texts: list[str]) -> list[models.SparseVector]:
-        if self._sparse_model is None:
-            self._sparse_model = SparseTextEmbedding(model_name="Qdrant/bm25")
-        return [models.SparseVector(indices=v.indices.tolist(), values=v.values.tolist())
-                for v in self._sparse_model.embed(texts)]
-
-    def _sparse_one(self, text: str) -> models.SparseVector:
-        return self._sparse([text])[0]
+        """Sparse BM25 vector per text over the shared stemmed tokens."""
+        return [models.SparseVector(indices=indices, values=values)
+                for indices, values in map(search_text.sparse, map(search_text.tokenize, texts))]
 
     # ----------------------------------------------------------------- index
 
@@ -122,7 +131,7 @@ class QdrantBackend:
                          "heading_path": c["heading_path"], "text": c["text"],
                          "tags": c["tags"], "aliases": c["aliases"], "links": c["links"],
                          "type": c["type"], "status": c["status"], "mtime": c["mtime"],
-                         "content_hash": h})
+                         "idx": c["idx"], "content_hash": h})
             for i, c in enumerate(chunks)
         ]
         self.client.upsert(config.COLLECTION, points=points, wait=True)
@@ -173,22 +182,47 @@ class QdrantBackend:
             must_not.append(models.FieldCondition(key="file_path", match=models.MatchValue(value=exclude)))
         return models.Filter(must=must, must_not=must_not) if (must or must_not) else None
 
+    @staticmethod
+    def _matched(point, wanted: dict[int, str]) -> list[str]:
+        """Query terms whose token id the point's sparse vector holds."""
+        ids = set(point.vector["bm25"].indices)
+        return [term for token, term in wanted.items() if token in ids]
+
     def search(self, query: str, k: int, *, tag: str | None = None,
                folder: str | None = None, exclude: str | None = None) -> list[Hit]:
         if not self.client.collection_exists(config.COLLECTION):
             return []
         flt = self._filter(tag, folder, exclude)
-        points = self.client.query_points(
-            config.COLLECTION,
-            prefetch=[
-                models.Prefetch(query=self._embed_query(query), using="dense", limit=max(20, k), filter=flt),
-                models.Prefetch(query=self._sparse_one(query), using="bm25", limit=max(20, k), filter=flt),
-            ],
-            query=models.FusionQuery(fusion=models.Fusion.RRF),
-            limit=k,
-            with_payload=True,
-        ).points
-        return [Hit(payload=p.payload, score=round(p.score, 4)) for p in points]
+        terms = search_text.terms(query)
+        wanted = {search_text.token_id(term): term for term in terms}
+
+        def ranked(using: str, vector) -> list[tuple]:
+            """One recall list as [(point, matched query terms)], best first."""
+            points = self.client.query_points(
+                config.COLLECTION, query=vector, using=using, limit=max(20, k), query_filter=flt,
+                with_payload=True, with_vectors=["bm25"]).points
+            hits = [(point, self._matched(point, wanted)) for point in points]
+            hits.sort(key=lambda hit: _stable(hit[0]))  # equal server scores resolve by note, then chunk
+            if using == "bm25":  # same lexical order as the other backends: full matches first
+                hits.sort(key=lambda hit: len(hit[1]) == len(terms), reverse=True)
+            return hits
+
+        # Two requests instead of one server-side fusion: the same two lists, so the
+        # same fused order, but each hit keeps the rank it holds in either list.
+        indices, values = search_text.sparse_query(terms)
+        lexical = ranked("bm25", models.SparseVector(indices=indices, values=values)) if terms else []
+        dense = ranked("dense", self._embed_query(query))
+        found: dict = {}  # point id -> [point, lexical_rank, dense_rank, matched_terms]
+        for slot, hits in enumerate((lexical, dense)):
+            for rank, (point, found_terms) in enumerate(hits, 1):
+                entry = found.setdefault(point.id, [point, None, None, found_terms])
+                entry[1 + slot] = rank
+        # A top lexical-only hit and a top dense-only hit fuse to the same score, and so
+        # do mirrored rank pairs: order those by note, then chunk, so the cut never flips.
+        ordered = sorted(found.values(), key=lambda e: (-fuse(e[1], e[2]), _note_key(e[0])))
+        return [Hit(payload=point.payload, score=round(fuse(lex, den), 4), lexical_rank=lex,
+                    dense_rank=den, matched_terms=found_terms)
+                for point, lex, den, found_terms in ordered[:k]]
 
     # ----------------------------------------------------------------- state
 

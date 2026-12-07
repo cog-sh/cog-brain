@@ -22,15 +22,23 @@ Use the Python executable shown in the lifecycle message if the default Python
 cannot import cog_brain.
 
 - `brain.context(cwd="/repo", query="task", budget=6000, lexical=True)` returns a
-  bounded project packet. Budget limits serialized characters, not measured tokens.
+  bounded project packet. `budget` limits serialized characters; `max_tokens`
+  additionally bounds estimated tokens and lists what it dropped in `dropped`.
 - `brain.read(file_path, section=None, max_chars=8000)` returns text, revision,
   truncation, retraction and supersession metadata.
 - `brain.list_notes(tag=None, folder=None, limit=200)` inventories existing paths;
   `brain.outline(file_path)` returns headings. `find_related` and `backlinks`
   preserve the existing navigation operations without MCP.
-- `brain.create(file_path, title, content, description="...", tags=[...], moc="...")`
-  creates a root note with an existing wiki-link. New filenames may be chosen;
-  existing paths come from results. Indexing happens automatically.
+- `brain.create(file_path, title, content, description="...", tags=[...], moc="...",
+  author="...")` creates a root note with an existing wiki-link. New filenames
+  may be chosen; existing paths come from results. Indexing happens
+  automatically. The result lists close existing notes under `similar` and
+  `retracted_similar` — read them first; update the existing note when the claim
+  is the same.
+- `brain.find_similar(text, k=5)` lists close notes with a 0..1 `score` before
+  you write; `brain.normalize(apply=False)` and `brain.promote_daily(apply=False)`
+  preview a frontmatter backfill and a daily-capture promotion, and write with
+  a backup only on `apply=True`.
 - `brain.update(file_path, content="addition", append=True)` appends safely.
   Full body replacement requires `expected_hash=brain.read(file_path)["revision"]`;
   keep the revision from the actual read you based the edit on. Re-read conflicts.
@@ -43,13 +51,13 @@ cannot import cog_brain.
 - `brain.handoff(file_path, state="...", next_step="...", verification="...", blockers="...")`
   updates the operational sections of an existing project card, preserving links.
 - CLI equivalent: `python -m cog_brain.cli call search` with JSON arguments on
-  stdin. Operations also include list_notes, outline, find_related and backlinks.
+  stdin. `cog-brain promote`, `find-similar` and `eval` are CLI-only.
 
 For a daily/weekly review, explicitly list `brain.list_notes(folder="daily")`
 and read selected paths. Raw captures remain excluded from ordinary retrieval.
 
-If the local runtime is unavailable and only MCP tools are connected, read
-[mcp.md](mcp.md) for the compatibility mapping and its capture/handoff limits.
+When only MCP tools are connected, read [mcp.md](mcp.md): capture, handoff,
+project, context and find_similar have tools with the same arguments.
 
 Before saving durable knowledge, search for an existing note. Update it when the
 claim is the same; keep distinct decisions separate. Preserve withdrawn claims

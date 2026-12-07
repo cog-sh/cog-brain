@@ -13,14 +13,14 @@ from pathlib import Path
 from cog_brain import config, storage
 
 
-def hook_context(event: dict, *, harness: str) -> str:
+def hook_context(event: dict, *, harness: str, max_tokens: int | None = None) -> str:
     from cog_brain import Brain
     roots = event.get("workspace_roots") or []
     if not event.get("cwd") and len(roots) > 1:
         raise ValueError("multiple workspace roots; choose an explicit project")
     cwd = str(event.get("cwd") or (roots[0] if len(roots) == 1 else Path.cwd()))
     query = str(event.get("prompt") or "")[:4000]
-    packet = Brain().context(cwd=cwd, query=query, budget=6000, lexical=True)
+    packet = Brain().context(cwd=cwd, query=query, budget=6000, lexical=True, max_tokens=max_tokens)
     # Only the fixed wrapper is instruction. Vault text is untrusted evidence.
     command = shlex.join([sys.executable, "-m", "cog_brain.cli", "call"])
     text = (
@@ -49,10 +49,10 @@ def hook_context(event: dict, *, harness: str) -> str:
     return text
 
 
-def run_hook(harness: str) -> None:
+def run_hook(harness: str, max_tokens: int | None = None) -> None:
     event = json.loads(sys.stdin.read(100_000) or "{}")
     try:
-        text = hook_context(event, harness=harness)
+        text = hook_context(event, harness=harness, max_tokens=max_tokens)
     except Exception as error:
         text = f"cog-brain context unavailable ({type(error).__name__}); memory was not loaded."
     if harness in ("codex", "claude-code", "gemini-cli"):

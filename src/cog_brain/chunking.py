@@ -11,10 +11,10 @@ from pathlib import Path
 
 from cog_brain import config, frontmatter
 
-EXCLUDE_DIRS = {".obsidian", ".trash", ".git", ".smart-env", "90-archive", "attachments", "daily"}
+EXCLUDE_DIRS = {".obsidian", ".trash", ".git", ".smart-env", "90-archive", "attachments", "daily", "knapsack"}
 MAX_FILE_BYTES = 1_000_000
 TAU_MAX = 1500  # chars, soft max per chunk
-CHUNKER_VERSION = "2"  # bump to force re-chunk of every file
+CHUNKER_VERSION = "3"  # bump to force re-chunk of every file
 
 
 def clean_wikilinks(text: str) -> str:
@@ -81,12 +81,19 @@ def contextualize(title: str, tags: list[str], aliases: list[str], heading_path:
     return "\n".join(parts)
 
 
+def is_daily_dir(name: str) -> bool:
+    """`daily` anywhere in the path, including emoji-prefixed folders like `📂 daily`."""
+    return name == "daily" or name.endswith(" daily")
+
+
 def iter_notes(*, include_daily: bool = False):
     """Yield (path, vault-relative posix path) for every indexable note."""
     for p in config.VAULT.rglob("*.md"):
         rel = p.relative_to(config.VAULT).as_posix()
-        excluded = EXCLUDE_DIRS - {"daily"} if include_daily else EXCLUDE_DIRS
-        if any(part in excluded for part in p.relative_to(config.VAULT).parts[:-1]):
+        parts = p.relative_to(config.VAULT).parts[:-1]
+        if any(part in EXCLUDE_DIRS and part != "daily" for part in parts):
+            continue
+        if not include_daily and any(is_daily_dir(part) for part in parts):
             continue
         if not p.resolve().is_relative_to(config.VAULT.resolve()):
             continue
