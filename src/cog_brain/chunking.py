@@ -11,7 +11,7 @@ from pathlib import Path
 
 from cog_brain import config, frontmatter
 
-EXCLUDE_DIRS = {".obsidian", ".trash", ".git", ".smart-env", "90-archive", "attachments", "daily"}
+EXCLUDE_DIRS = {".obsidian", ".trash", ".git", ".smart-env", "90-archive", "attachments", "daily", "knapsack"}
 MAX_FILE_BYTES = 1_000_000
 TAU_MAX = 1500  # chars, soft max per chunk
 CHUNKER_VERSION = "3"  # bump to force re-chunk of every file
