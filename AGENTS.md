@@ -40,6 +40,11 @@ docs/           resources.md (curated links)
 ```bash
 uv sync
 uv run python tests/test_local_api.py   # isolated regression + real MCP + native adapter proof
+uv run python tests/test_dense_index.py # isolated vector lifecycle, model migration and KNN limits
+uv run python tests/test_retrieval_parity.py # Python / JSON CLI / MCP ranking and project scoping
+uv run python tests/test_no_mcp.py      # packaging and no-extra API/CLI/HTTP; needs uv's wheel cache
+uv run python tests/test_eval_harness.py # synthetic benchmark and artifact privacy checks
+uv run python tests/test_lifecycle_recall.py # hook uses the sqlite index, falls back to the lexical scan
 uv run python tests/test_server.py      # every tool against the live vault
 uv run python tests/probe_e2e.py        # real MCP protocol over stdio
 uv run python tests/test_harnesses.py   # config emitter dialects
