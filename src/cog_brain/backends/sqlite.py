@@ -409,12 +409,21 @@ class SqliteBackend:
                "FROM (SELECT chunk_rowid, distance FROM vec_chunks WHERE embedding MATCH ? "
                "ORDER BY distance LIMIT ?) k "
                "JOIN chunks c ON k.chunk_rowid = c.rowid" + where + " ORDER BY k.distance")
-        limit = max(k * 4, 50)
+        ceiling = min(total, 4096)  # sqlite-vec's hard KNN k limit
+        limit = min(max(k * 4, 50), ceiling)
         while True:
             rows = self.con.execute(sql, [qbytes, limit, *args]).fetchall()
             if len(rows) >= k or limit >= total:
                 return rows
-            limit = min(limit * 4, total)
+            if limit == ceiling:
+                # A cap alone would hide scoped hits beyond the first 4096 neighbours.
+                return self.con.execute(
+                    "SELECT c.rowid, c.rel_path, c.note_title, c.heading_path, c.text, c.tokens, "
+                    "vec_distance_cosine(v.embedding, ?) AS distance "
+                    "FROM vec_chunks v JOIN chunks c ON v.chunk_rowid=c.rowid "
+                    "WHERE 1" + where + " ORDER BY distance, c.rel_path, c.rowid LIMIT ?",
+                    [qbytes, *args, k]).fetchall()
+            limit = min(limit * 4, ceiling)
 
     def _dense(self, query: str, k: int, tag, folder, exclude) -> list[tuple]:
         """Dense KNN rows: [(chunk_rowid, rel_path, note_title, heading_path, text, tokens, distance)]."""
