@@ -4,7 +4,9 @@ adapter must surface the same ranking. A project-scoped search must not starve b
 projects' stronger notes. Offline: tempdir vault, sqlite backend with the dense layer off."""
 import asyncio
 import json
+import math
 import os
+import random
 import shutil
 import subprocess
 import sys
@@ -26,8 +28,9 @@ os.environ.pop("COG_BRAIN_RERANKER", None)
 SRC = Path(__file__).resolve().parents[1] / "src"
 sys.path.insert(0, str(SRC))
 
-from cog_brain import Brain, config, frontmatter, operations, server  # noqa: E402
+from cog_brain import Brain, config, frontmatter, operations, search_text, server  # noqa: E402
 from cog_brain.backends.markdown import MarkdownBackend  # noqa: E402
+from cog_brain.backends.sqlite import SqliteBackend, _Embedder  # noqa: E402
 
 fails = []
 
@@ -210,6 +213,8 @@ with patch.object(config, "RERANKER", "qwen3-reranker"):
 
 class Counting:
     """Backend stand-in that records the size of every search it is asked for."""
+    name = "counting"
+
     def __init__(self, inner):
         self.inner, self.sizes = inner, []
 
@@ -220,12 +225,115 @@ class Counting:
     def count(self):
         return self.inner.count()
 
+    def status(self):
+        return self.inner.status()
+
 
 print("== scoping cost ==")
 counting = Counting(operations.backend)
 kept = operations.rank_candidates("зетов", 5, backend=counting, keep=lambda p: False)  # 3 matches, none kept
 check("a query the backend has exhausted ends the scoped fetch after one call",
       kept == [] and len(counting.sizes) == 1, str(counting.sizes))
+
+# ------------------------------------------------------------- scoped reranker pool
+
+print("== scoped reranker pool ==")
+RQ2 = "граф узлы ребра"  # dedicated terms of the R fixture
+# Two repeated-body hits rank first; the title hit is deep behind 160 stronger unrelated notes.
+# The rerank pool (max(4k, 50)) must be collected before the cut, or a sparse project stops at
+# k mediocre candidates and never sees the deep title hit.
+note("r1.md", "Граф узлы ребра. Граф узлы ребра. Граф узлы ребра, запись первая.\n", title="R один", project="R")
+note("r2.md", "Граф узлы ребра. Граф узлы ребра. Граф узлы ребра, запись вторая.\n", title="R два", project="R")
+note("r3.md", "Граф, узлы, ребра — краткая карта. "
+     + "Эта заметка поясняет устройство без общих слов запроса, длинное описание следует далее "
+     + "и продолжается здесь, пока не наберётся достаточно длины для низкой нормы.\n" * 6,
+     title="Граф узлы ребра", project="R")
+for i in range(160):
+    note(f"other-r-{i:03d}.md", f"Граф и узлы, ребра взвешенные, запись {i}.\n",
+         title=f"Другая граф {i}", project=f"other-r-{i // 10}")
+operations.run_indexer()
+
+premise = [h["file_path"] for h in brain_hits(RQ2, 3, project="R")]
+check("premise: without the reranker the deep title hit ranks last in the project",
+      premise == ["r1.md", "r2.md", "r3.md"], str(premise))
+counting = Counting(operations.backend)
+with patch.object(operations, "backend", counting), patch.object(config, "RERANKER", "lexical"):
+    scoped_r = brain_hits(RQ2, 2, project="R")
+check("the scoped rerank pool grew past the first fetch",
+      150 in counting.sizes and len(counting.sizes) >= 2, str(counting.sizes))
+check("a deep title hit reranks first in a sparse project",
+      [h["file_path"] for h in scoped_r] == ["r3.md", "r1.md"]
+      and scoped_r[0].get("why", {}).get("rerank_score", -1) > scoped_r[1].get("why", {}).get("rerank_score", -1),
+      str([(h["file_path"], h.get("why", {}).get("rerank_score")) for h in scoped_r]))
+for rel in ("r1.md", "r2.md", "r3.md"):
+    shutil.copy(VAULT / rel, V2 / rel)
+cli("create", {"file_path": "seed2.md", "title": "Seed 2", "content": "Вторая стартовая заметка без терминов запроса [[r1]]",
+               "description": "Синхронизация индекса второго хранилища"},
+    COG_BRAIN_VAULT=str(V2), COG_BRAIN_STATE_DIR=str(TD / "state2"), COG_BRAIN_SQLITE_DB=str(TD / "state2" / "sqlite.db"))
+alone_r = cli("search", {"query": RQ2, "limit": 2, "max_chars": 100_000},
+              COG_BRAIN_VAULT=str(V2), COG_BRAIN_STATE_DIR=str(TD / "state2"), COG_BRAIN_SQLITE_DB=str(TD / "state2" / "sqlite.db"),
+              COG_BRAIN_RERANKER="lexical")
+alone_r_paths = [h["file_path"] for h in json.loads(alone_r.stdout).get("hits", [])]
+check("scoped reranked order equals the same project searched alone",
+      [h["file_path"] for h in scoped_r] == alone_r_paths,
+      f"scoped={[h['file_path'] for h in scoped_r]} alone={alone_r_paths}")
+
+# ------------------------------------------------------------- dense parity, fake embedder
+
+print("== dense parity, fake embedder ==")
+# A real backend property, reported not fixed here: the dense KNN LIMIT scales with the requested
+# pool (max(4k, 50) per rank), so a candidate's dense_rank depends on the pool width of the query,
+# and a physically reindexed smaller corpus also shifts lexical IDF — scoped-vs-alone equality is
+# therefore asserted only on the lexical paths above, never against a reindexed dense corpus.
+class DenseFake:
+    """Deterministic offline embedder: one seeded pseudo-random unit vector per stem; a text is
+    the normalized sum of its stems' vectors. Same stems land close, disjoint texts apart —
+    dense KNN is exact and reproducible without downloading any model."""
+    DIM = 64
+
+    @classmethod
+    def _unit(cls, token):
+        rng = random.Random(f"cog-brain-dense:{token}")
+        vec = [rng.uniform(-1.0, 1.0) for _ in range(cls.DIM)]
+        norm = math.sqrt(sum(x * x for x in vec)) or 1.0
+        return [x / norm for x in vec]
+
+    def embed(self, texts, batch_size=16):
+        out = []
+        for text in texts:
+            acc = [0.0] * self.DIM
+            for token in set(search_text.tokenize(text)):
+                for axis, value in enumerate(self._unit(token)):
+                    acc[axis] += value
+            out.append(acc)
+        return out
+
+
+_orig = (_Embedder._model, _Embedder._failed, config.SQLITE_VEC, operations.backend)
+try:
+    _Embedder._model = DenseFake()
+    _Embedder._failed = False
+    config.SQLITE_VEC = True
+    vec_db = SqliteBackend(TD / "vec-parity.db")  # fresh DB: no cross-config backend cache
+    vec_db.sync()
+    with patch.object(operations, "backend", vec_db):
+        for q in ("решение по мониторингу", "метрики", QUERY):
+            for k in (3, 5):
+                hits, sem = brain_hits(q, k), semantic_hits(q, k)
+                check(f"order parity, dense on: {q!r} k={k}",
+                      [h["file_path"] for h in hits] == [h["file_path"] for h in sem],
+                      f"{[h['file_path'] for h in hits]} vs {[h['file_path'] for h in sem]}")
+                mismatch = [(a["file_path"], sorted(a.get("why") or {}), sorted(b.get("why") or {}))
+                            for a, b in zip(hits, sem) if a.get("why") != b.get("why")]
+                check(f"why parity, dense on: {q!r} k={k}", not mismatch, str(mismatch[:1]))
+        top = semantic_hits("решение по мониторингу", 5)
+        check("dense ranks are fused into the shared pipeline with full why",
+              any(h["why"]["via"] == "hybrid" and h["why"]["dense_rank"] is not None
+                  and h["why"]["lexical_rank"] is not None for h in top)
+              and all(WHY <= set(h["why"]) for h in top),
+              str([(h["file_path"], h["why"]["via"], h["why"]["lexical_rank"], h["why"]["dense_rank"]) for h in top]))
+finally:
+    _Embedder._model, _Embedder._failed, config.SQLITE_VEC, operations.backend = _orig
 
 print(f"\n{'FAILED: ' + ', '.join(fails) if fails else 'ALL PASSED'} ({len(fails)} failed)")
 sys.exit(1 if fails else 0)

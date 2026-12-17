@@ -384,9 +384,10 @@ def rank_candidates(query: str, k: int, *, backend, per_note: int = 1, rerank: b
     `why` is the hit's rank evidence, with `rerank_score` added when reranked.
 
     `keep` restricts candidates (a project filter): the fetch then grows, bounded by the backend's
-    index size, until k kept hits exist or the backend is exhausted, and the filter runs before the
-    reranker's top-k cut — a scoped search returns what the unscoped ranking restricted to those
-    notes would return."""
+    index size, until the rerank pool (`k` without a reranker) is filled with kept hits or the
+    backend is exhausted, and the filter runs before the reranker's top-k cut — a scoped search
+    collects the same candidate pool the unscoped one reranks, restricted to those notes, so a
+    later title/phrase hit cannot be lost to k mediocre ones."""
     per_note = max(1, per_note)
     pool = max(k * 4, 50) if rerank else k
     fetch = pool * 3 * per_note
@@ -405,7 +406,7 @@ def rank_candidates(query: str, k: int, *, backend, per_note: int = 1, rerank: b
                 break
         kept = candidates if keep is None else [p for p in candidates if keep(p)]
         # Fewer rows than asked for: the backend has nothing more for this query.
-        if keep is None or len(kept) >= k or len(rows) < fetch or fetch >= ceiling:
+        if keep is None or len(kept) >= pool or len(rows) < fetch or fetch >= ceiling:
             break
         fetch = min(fetch * 2, ceiling)
     if rerank:
@@ -413,7 +414,7 @@ def rank_candidates(query: str, k: int, *, backend, per_note: int = 1, rerank: b
         scored = sorted(
             ((search_text.rerank_score(query_terms, p.matched_terms, p.payload.get("text") or "",
                                        p.payload.get("note_title") or "", p.payload.get("heading_path") or ""), p)
-             for p in kept), key=lambda pair: -pair[0])[:k]
+             for p in kept[:pool]), key=lambda pair: -pair[0])[:k]
     else:
         scored = [(None, p) for p in kept[:k]]
     out = []
