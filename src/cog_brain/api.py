@@ -8,7 +8,7 @@ import subprocess
 from datetime import datetime
 from pathlib import Path
 
-from cog_brain import chunking, config, errors, frontmatter, storage
+from cog_brain import chunking, config, errors, frontmatter, search_text, storage
 
 
 def project_root(cwd: str | Path) -> Path:
@@ -110,6 +110,8 @@ class Brain:
                max_chars: int = 8000, lexical: bool = False) -> dict:
         if not 1 <= limit <= 50 or not 1 <= max_chars <= 100_000:
             self._fail("limit must be 1..50; max_chars must be 1..100000")
+        if error := self.ops.reranker_error():
+            self._fail(error)
         from cog_brain.backends.markdown import MarkdownBackend
         backend = MarkdownBackend() if lexical else self.ops.backend
         status = backend.status()
@@ -120,27 +122,35 @@ class Brain:
             idx = link_index()
             allowed.add(card["file_path"])
             allowed.update(idx[t.lower()] for t in raw_links(card["body"]) if t.lower() in idx)
-        hits, remaining, seen = [], max_chars, set()
-        for hit in backend.search(query, max(limit * 5, 50)):
-            rel = hit.payload.get("file_path")
-            if rel in seen:
-                continue
-            path, error = self.ops.load_note(rel)
-            if error:
-                continue
-            if project:
-                fm, _, tags, _, _ = chunking.parse_note(path)
-                identity = card["project"] if card else project
-                if rel not in allowed and fm.get("project") != identity and identity not in tags:
-                    continue
-            item = self.ops.cite(hit)
+        keep = None
+        if project:
+            identity = card["project"] if card else project
+            checked: dict[str, bool] = {}
+
+            def keep(p):
+                rel = p.payload.get("file_path")
+                if rel in allowed:
+                    return True
+                if rel not in checked:
+                    checked[rel] = False
+                    path, error = self.ops.load_note(rel)
+                    if not error:
+                        fm, _, tags, _, _ = chunking.parse_note(path)
+                        checked[rel] = fm.get("project") == identity or identity in tags
+                return checked[rel]
+        # One ranking pipeline with semantic_search; the project filter runs inside it, before
+        # the reranker's top-k cut, so other projects' stronger hits cannot starve this one.
+        hits, remaining = [], max_chars
+        for why, p in self.ops.rank_candidates(query, limit, backend=backend,
+                                               rerank=search_text.reranker() == "lexical", keep=keep):
+            item = self.ops.cite(p)
             text = item.get("text") or ""
             allowance = min(remaining, max(200, max_chars // limit))
             item["text"], item["truncated"] = text[:allowance], len(text) > allowance
+            item["why"] = why
             remaining -= len(item["text"])
             hits.append(item)
-            seen.add(rel)
-            if len(hits) >= limit or remaining <= 0:
+            if remaining <= 0:
                 break
         warnings = ["lexical retrieval"] if lexical else []
         if status.get("failed"):

@@ -37,6 +37,7 @@ from datetime import date, datetime, timedelta, timezone
 
 from cog_brain import chunking, config, search_text
 from cog_brain.backends import get_backend
+from cog_brain.backends.base import Hit
 from cog_brain.graph import link_index, raw_links
 
 VAULT = config.VAULT.resolve()
@@ -366,6 +367,63 @@ def section_text(text: str, section: str) -> str:
         raise ValueError(f"section not found: {section}")
     return "".join(lines[start:])
 
+def reranker_error() -> str:
+    """Why the configured reranker cannot run: "" when it is off or "lexical"."""
+    reranker = search_text.reranker()
+    if not reranker or reranker == "lexical":
+        return ""
+    return (f"error: COG_BRAIN_RERANKER={reranker!r} is not supported: the Ollama endpoint has "
+            "no rerank or score route; use 'lexical' or unset it")
+
+
+def rank_candidates(query: str, k: int, *, backend, per_note: int = 1, rerank: bool = False,
+                    tag: str | None = None, folder: str | None = None,
+                    keep=None) -> list[tuple[dict, Hit]]:
+    """The one ranking pipeline under `semantic_search` and `Brain.search`: fetch candidates with a
+    per-note cap, then optionally re-rank them lexically. Returns (why, hit) pairs in final order;
+    `why` is the hit's rank evidence, with `rerank_score` added when reranked.
+
+    `keep` restricts candidates (a project filter): the fetch then grows, bounded by the backend's
+    index size, until k kept hits exist or the backend is exhausted, and the filter runs before the
+    reranker's top-k cut — a scoped search returns what the unscoped ranking restricted to those
+    notes would return."""
+    per_note = max(1, per_note)
+    pool = max(k * 4, 50) if rerank else k
+    fetch = pool * 3 * per_note
+    ceiling = backend.count() if keep is not None else 0
+    while True:
+        rows = backend.search(query, fetch, tag=tag, folder=folder)
+        candidates, seen = [], {}
+        for p in rows:
+            fp = p.payload.get("file_path")
+            used = seen.get(fp, 0)
+            if used >= per_note:
+                continue
+            seen[fp] = used + 1
+            candidates.append(p)
+            if keep is None and len(candidates) >= pool:
+                break
+        kept = candidates if keep is None else [p for p in candidates if keep(p)]
+        # Fewer rows than asked for: the backend has nothing more for this query.
+        if keep is None or len(kept) >= k or len(rows) < fetch or fetch >= ceiling:
+            break
+        fetch = min(fetch * 2, ceiling)
+    if rerank:
+        query_terms = search_text.terms(query)
+        scored = sorted(
+            ((search_text.rerank_score(query_terms, p.matched_terms, p.payload.get("text") or "",
+                                       p.payload.get("note_title") or "", p.payload.get("heading_path") or ""), p)
+             for p in kept), key=lambda pair: -pair[0])[:k]
+    else:
+        scored = [(None, p) for p in kept[:k]]
+    out = []
+    for rerank_score, p in scored:
+        why = p.why()
+        if rerank_score is not None:
+            why["rerank_score"] = round(rerank_score, 4)
+        out.append((why, p))
+    return out
+
 def semantic_search(query: str, k: int = 8, tag: str | None = None, folder: str | None = None,
                     chunks_per_note: int = 1) -> str:
     """Hybrid (dense+BM25, RRF) semantic search over the Obsidian vault. Returns chunks with file_path citations.
@@ -388,39 +446,16 @@ def semantic_search(query: str, k: int = 8, tag: str | None = None, folder: str 
     per_note = max(1, chunks_per_note)
     if not 1 <= k <= 50 or not 1 <= per_note <= 10:
         return "error: k must be 1..50 and chunks_per_note 1..10"
-    reranker = search_text.reranker()
-    if reranker and reranker != "lexical":
-        return (f"error: COG_BRAIN_RERANKER={reranker!r} is not supported: the Ollama endpoint has "
-                "no rerank or score route; use 'lexical' or unset it")
-    pool = max(k * 4, 50) if reranker else k
-    seen: dict[str, int] = {}
-    candidates = []
-    for p in backend.search(query, pool * 3 * per_note, tag=tag, folder=folder):
-        fp = p.payload.get("file_path")
-        used = seen.get(fp, 0)
-        if used >= per_note:
-            continue
-        seen[fp] = used + 1
-        candidates.append(p)
-        if len(candidates) >= pool:
-            break
-    if reranker:
-        query_terms = search_text.terms(query)
-        candidates = sorted(
-            ((search_text.rerank_score(query_terms, p.matched_terms, p.payload.get("text") or "",
-                                       p.payload.get("note_title") or "", p.payload.get("heading_path") or ""), p)
-             for p in candidates), key=lambda pair: -pair[0])[:k]
-    else:
-        candidates = [(None, p) for p in candidates]
+    if error := reranker_error():
+        return error
     stale = stale_count()
     out = []
-    for rerank_score, p in candidates:
+    for why, p in rank_candidates(query, k, backend=backend, per_note=per_note,
+                                  rerank=search_text.reranker() == "lexical", tag=tag, folder=folder):
         item = cite(p)
         item["index_stale"] = stale
         item.update(note_flags(item["file_path"]))   # a retracted note stays searchable, but says so
-        item["why"] = p.why()
-        if rerank_score is not None:
-            item["why"]["rerank_score"] = round(rerank_score, 4)
+        item["why"] = why
         out.append(item)
     return json.dumps(out, ensure_ascii=False, indent=1)
 
