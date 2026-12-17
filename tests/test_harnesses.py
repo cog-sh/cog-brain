@@ -1,5 +1,7 @@
 """Harness emitter: every dialect renders, TOML merge keeps foreign tables."""
 import json
+import os
+import subprocess
 import sys
 import tempfile
 from pathlib import Path
@@ -42,6 +44,29 @@ try:
     check("unknown harness raises", False)
 except KeyError:
     check("unknown harness raises", True)
+
+# every emitted launcher pins the runtime mcp dependency, whatever the source points at
+check("default argv pins mcp>=1,<2",
+      H.launch_argv() == ["uvx", "--with", "mcp>=1,<2", "--from",
+                          "git+https://github.com/cog-sh/cog-brain", H.NAME],
+      str(H.launch_argv()))
+local = H.launch_argv(source="/tmp/local-repo")
+check("local source preserved and pinned", "--with" in local and local[local.index("--with") + 1] == "mcp>=1,<2"
+      and local[local.index("--from") + 1] == "/tmp/local-repo", str(local))
+gitv = H.launch_argv(source="git+https://example.com/x")
+check("git source preserved and pinned", "--with" in gitv and gitv[gitv.index("--with") + 1] == "mcp>=1,<2"
+      and gitv[gitv.index("--from") + 1] == "git+https://example.com/x", str(gitv))
+src = str(Path(__file__).resolve().parents[1] / "src")
+envr = subprocess.run([sys.executable, "-c",
+                       "import json, sys; sys.path.insert(0, sys.argv[1]); "
+                       "from cog_brain import harnesses; print(json.dumps(harnesses.launch_argv()))", src],
+                      capture_output=True, text=True, timeout=60,
+                      env=dict(os.environ, COG_BRAIN_MCP_SOURCE="git+https://example.com/env"))
+envv = json.loads(envr.stdout or "[]")
+check("env override source preserved", "--from" in envv and envv[envv.index("--from") + 1] == "git+https://example.com/env",
+      envr.stdout.strip() or envr.stderr.strip()[:120])
+check("env override still pins mcp", "--with" in envv and envv[envv.index("--with") + 1] == "mcp>=1,<2",
+      envr.stdout.strip())
 
 with tempfile.TemporaryDirectory() as td:
     p = Path(td) / "config.toml"

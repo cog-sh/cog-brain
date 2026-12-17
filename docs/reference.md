@@ -151,9 +151,9 @@ silently borrow another project's context.
 
 ## MCP clients
 
-The launch source carries the `[mcp]` extra, which the MCP adapter needs since it
-became an optional dependency; a bare `git+…` source installs without it and the
-server exits with a one-line fix.
+The launcher pins the adapter dependency with `--with 'mcp>=1,<2'`, so any source
+(a local checkout, a bare git URL, a PyPI name) serves MCP; the `[mcp]` extra only
+matters for `uv tool install`.
 
 ```json
 {
@@ -161,7 +161,7 @@ server exits with a one-line fix.
     "cog-brain": {
       "type": "stdio",
       "command": "uvx",
-      "args": ["--from", "cog-brain[mcp] @ git+https://github.com/cog-sh/cog-brain", "cog-brain"],
+      "args": ["--with", "mcp>=1,<2", "--from", "git+https://github.com/cog-sh/cog-brain", "cog-brain"],
       "env": { "COG_BRAIN_BACKEND": "sqlite" }
     }
   }

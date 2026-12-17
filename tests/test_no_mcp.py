@@ -13,7 +13,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 SRC = ROOT / "src"
 GIT = "git+https://github.com/cog-sh/cog-brain"
-EXTRA_SOURCE = f"cog-brain[mcp] @ {GIT}"
+PIN = "mcp>=1,<2"
 
 fails = []
 
@@ -139,10 +139,18 @@ with tempfile.TemporaryDirectory() as td:
         http.wait(timeout=10)
 
     r = run([vpy, "-c", "import json; from cog_brain import harnesses as H; "
-                        "print(json.dumps(H.build_spec()['args']))"], env=env)
-    check("harnesses: default spec carries the extra", EXTRA_SOURCE in r.stdout, r.stdout.strip()[:200])
+                        "print(json.dumps(H.launch_argv()))"], env=env)
+    argv = json.loads(r.stdout) if r.stdout.strip().startswith("[") else []
+    check("harnesses: default launch pins mcp>=1,<2",
+          "--with" in argv and argv[argv.index("--with") + 1] == PIN
+          and argv[argv.index("--from") + 1] == GIT, r.stdout.strip()[:200])
     r = run([vpy, "-m", "cog_brain.cli", "mcp-config", "--harness", "omp"], env=env)
-    check("cli: mcp-config --harness omp carries the extra", EXTRA_SOURCE in r.stdout, r.stdout.strip()[:200])
+    check("cli: mcp-config --harness omp pins mcp>=1,<2",
+          "--with" in r.stdout and PIN in r.stdout and GIT in r.stdout, r.stdout.strip()[:200])
+    r = run([vpy, "-m", "cog_brain.cli", "mcp-config", "--harness", "omp",
+             "--source", str(root / "local-src")], env=env)
+    check("cli: explicit local source keeps the mcp pin",
+          PIN in r.stdout and str(root / "local-src") in r.stdout, r.stdout.strip()[:200])
 
     inst = run(["uv", "pip", "install", "--python", vpy, "--offline", f"{ROOT}[mcp]"], timeout=600)
     check("install with the [mcp] extra succeeds",

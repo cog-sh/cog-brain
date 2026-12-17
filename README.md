@@ -38,18 +38,20 @@ engine runs locally without Docker or an embedding service.
 uv tool install git+https://github.com/cog-sh/cog-brain
 ```
 
-This installs the Python API, CLI and lifecycle hooks. Serving MCP to a client is
-opt-in and needs the `mcp` extra:
+This installs the Python API, CLI and lifecycle hooks. MCP client configs emitted
+by `cog-brain mcp-config` and `cog-brain install --mode mcp` add
+`--with 'mcp>=1,<2'` themselves, so any uvx source serves MCP; a tool install that
+serves MCP directly needs the `mcp` extra:
 
 ```bash
 uv tool install "cog-brain[mcp] @ git+https://github.com/cog-sh/cog-brain"
 ```
 
-> **Upgrading an existing MCP setup?** After the upgrade the MCP server no longer
-> starts without that extra: it prints a one-line fix and exits instead of a
-> traceback. Reinstall with the command above, or point your client's `--from`
-> source at `"cog-brain[mcp] @ git+https://github.com/cog-sh/cog-brain"`. Hook and
-> API integrations never need the extra.
+> **Upgrading an existing MCP setup?** After the upgrade the MCP server refuses to
+> start without the pinned `mcp` package: it prints a one-line fix and exits
+> instead of a traceback. Re-emit the client config (`cog-brain mcp-config`, or
+> `cog-brain install --mode mcp`) to get the pinned launcher, or reinstall with
+> the extra above. Hook and API integrations never need it.
 
 Point it at your existing vault and build the local index:
 
@@ -59,8 +61,10 @@ cog-brain doctor
 ```
 
 Setup saves the vault and backend to `~/.config/cog-brain/config.toml`, preserving
-other settings and backing up changes. SQLite is the default: no Docker, account
-or model download. Replace `~/Notes` with your folder of notes.
+other settings and backing up changes. SQLite is the default: no Docker or
+account. Its hybrid search embeds with a local model that is downloaded once on
+the first index build; set `COG_BRAIN_SQLITE_VEC=false` for purely lexical search
+with no download. Replace `~/Notes` with your folder of notes.
 
 ### 2. Connect your agent
 

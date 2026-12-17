@@ -22,10 +22,10 @@ NAME = "cog-brain"
 
 # Source for `uvx --from <source> cog-brain`. Override per-invocation with
 # `--source`; override the default for everyone with COG_BRAIN_MCP_SOURCE.
-# A git URL, a local path, or a PyPI project name all work. The default carries
-# the [mcp] extra, which the server needs since mcp became an optional dependency.
+# A git URL, a local path, or a PyPI project name all work. Whatever the source,
+# launch_argv pins the runtime dependency, so a bare source still serves MCP.
 DEFAULT_SOURCE = os.environ.get(
-    "COG_BRAIN_MCP_SOURCE", "cog-brain[mcp] @ git+https://github.com/cog-sh/cog-brain"
+    "COG_BRAIN_MCP_SOURCE", "git+https://github.com/cog-sh/cog-brain"
 )
 
 # Formats: how a client spells a local server.
@@ -117,8 +117,12 @@ def resolve(name: str) -> Harness:
 # --------------------------------------------------------------------------- spec
 
 def launch_argv(source: str | None = None, extra_args: list[str] | None = None) -> list[str]:
-    """`uvx --from <source> cog-brain [extra]` — clone-free."""
-    return ["uvx", "--from", source or DEFAULT_SOURCE, NAME, *(extra_args or [])]
+    """`uvx --with 'mcp>=1,<2' --from <source> cog-brain [extra]` — clone-free.
+
+    The pin lives here, not in the source string, so an explicit `--source` (a
+    local checkout, a bare git URL) still launches a server that can import mcp.
+    """
+    return ["uvx", "--with", "mcp>=1,<2", "--from", source or DEFAULT_SOURCE, NAME, *(extra_args or [])]
 
 
 def build_spec(source: str | None = None, env: dict[str, str] | None = None,
