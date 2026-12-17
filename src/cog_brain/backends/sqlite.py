@@ -8,12 +8,24 @@ every lexical backend shares (``search_text``) with dense cosine KNN, by
 reciprocal-rank fusion — the same ``fuse`` the Qdrant backend reports, so hits
 carry ``lexical_rank``, ``dense_rank`` and ``via`` like everywhere else.
 
+The vec0 table declares ``distance_metric=cosine`` in its DDL (a column
+constraint; vec0's default is L2, which ranks unnormalised vectors differently).
+Vector compatibility — model name, dimension, metric — is stored in ``meta`` and
+decided at open without any embedding: opening an index never embeds and never
+rebuilds. A changed model or dimension only marks the table stale; ``search``
+degrades to lexical and never mutates the index, and the next ``sync()`` drops
+and rebuilds the table, embedding exactly the chunks that still lack a vector —
+an incremental sync of a current index embeds nothing. Embedding failures never
+raise out of ``search`` and never block a note's lexical indexing; they surface
+in ``status()``/``health()``, and the next sync backfills.
+
 Set ``COG_BRAIN_SQLITE_VEC=false`` for BM25-only behaviour (the pre-0.3 default).
 """
 from __future__ import annotations
 
 import hashlib
 import sqlite3
+import struct
 import sys
 import time
 from pathlib import Path
@@ -26,8 +38,17 @@ NAME = "sqlite"
 _CHUNKS = ("CREATE VIRTUAL TABLE IF NOT EXISTS chunks USING fts5("
            "rel_path UNINDEXED, tags UNINDEXED, note_title UNINDEXED, heading_path UNINDEXED, "
            "text UNINDEXED, tokens, tokenize='unicode61')")
+_VEC_METRIC = "cosine"
 
 _EMBED_BATCH = 16
+
+
+def _vec_ddl(dims: int) -> str:
+    # distance_metric is a vec0 column constraint (sqlite-vec >= 0.1.9); without it
+    # the table silently ranks by L2, which differs from cosine on unnormalised vectors.
+    return ("CREATE VIRTUAL TABLE IF NOT EXISTS vec_chunks USING vec0("
+            f"embedding float[{dims}] distance_metric={_VEC_METRIC}, "
+            "chunk_rowid INTEGER, rel_path TEXT)")
 
 
 def _load_vec(con: sqlite3.Connection):
@@ -86,8 +107,48 @@ class SqliteBackend:
         self.con.commit()
         self._vec = _load_vec(self.con) if config.SQLITE_VEC else None
         self._dims: int | None = None
+        self._stale: str | None = None
+        self._vec_error: str | None = None
         self._ensure_vec()
         self._ensure_chunks()
+
+    def _vec_table(self) -> bool:
+        return bool(self.con.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='vec_chunks'").fetchone())
+
+    def _vec_meta(self) -> dict:
+        rows = dict(self.con.execute("SELECT key, value FROM meta WHERE key LIKE 'vec\\_%' ESCAPE '\\'"))
+        return {"dims": int(rows["vec_dims"]) if "vec_dims" in rows else None,
+                "model": rows.get("vec_model"), "metric": rows.get("vec_metric")}
+
+    def _model_stale(self, model: str | None) -> str | None:
+        if model is not None and model != config.EMBED_MODEL_FASTEMBED:
+            return f"model changed: {model} -> {config.EMBED_MODEL_FASTEMBED}"
+        return None
+
+    def _vec_stale_reason(self, meta: dict, table: bool) -> str | None:
+        """Why the vector table cannot be used as it is, if at all: a changed
+        model, or a table predating the stored metric/dimension."""
+        model_stale = self._model_stale(meta["model"])
+        if model_stale:
+            return model_stale
+        if table and (meta["metric"] != _VEC_METRIC or meta["dims"] is None):
+            return "vector table without stored metric/dimension metadata"
+        return None
+
+    def _ensure_vec(self) -> None:
+        """Decide vector compatibility from ``meta`` alone — opening an index never
+        embeds and never rebuilds. A changed model, or a table predating the stored
+        metric/dimension, only marks the table stale: search degrades to lexical,
+        and the next sync() drops and rebuilds the table."""
+        if self._vec is None:
+            return
+        meta = self._vec_meta()
+        self._stale = self._vec_stale_reason(meta, self._vec_table())
+        if self._stale is None and meta["dims"] is not None:
+            self._dims = meta["dims"]
+            self.con.execute(_vec_ddl(self._dims))
+            self.con.commit()
 
     def _ensure_chunks(self) -> None:
         """Create the chunk table. An index built before stemming has no ``tokens``
@@ -101,42 +162,24 @@ class SqliteBackend:
                 self.con.execute("DROP TABLE chunks")
                 for table in ("files", "snapshots", "failures"):
                     self.con.execute(f"DELETE FROM {table}")
+                if self._vec is not None and self._vec_table():
+                    # Old vectors would alias onto the rebuilt chunks: FTS5 hands the
+                    # freed rowids straight back out. The sync below re-embeds all.
+                    self.con.execute("DELETE FROM vec_chunks")
                 rebuild = True
             self.con.execute(_CHUNKS)
         if rebuild:
             self.sync()
 
-    def _ensure_vec(self) -> None:
-        """Create the vector table once the embedding dimension is known. A stale
-        dimension (model changed) drops and rebuilds; embeddings are cheap locally."""
-        if self._vec is None:
-            return
-        model = _Embedder.get()
-        if model is None:
-            return
-        probe = list(model.embed(["dimension probe"]))[0]
-        dims = len(probe)
-        row = self.con.execute("SELECT value FROM meta WHERE key='vec_dims'").fetchone()
-        if row and int(row[0]) != dims:
-            self.con.execute("DROP TABLE IF EXISTS vec_chunks")
-            self.con.execute("DELETE FROM meta WHERE key='vec_model'")
-        self._dims = dims
-        self.con.execute(
-            "CREATE VIRTUAL TABLE IF NOT EXISTS vec_chunks USING vec0("
-            "embedding float[%d], chunk_rowid INTEGER, rel_path TEXT)" % dims)
-        if not self.con.execute("SELECT 1 FROM meta WHERE key='vec_model'").fetchone():
-            self.con.execute("INSERT OR REPLACE INTO meta VALUES ('vec_model', ?)",
-                             (config.EMBED_MODEL_FASTEMBED,))
-        self.con.commit()
-
     # ---------------------------------------------------------------- indexing
 
     def _forget(self, rel: str) -> None:
+        # Vectors first: their rows key on chunk rowids, and FTS5 hands a deleted
+        # rowid to the very next insert — deleting chunks first would weld an old
+        # vector onto the new text.
+        if self._vec is not None and self._vec_table():
+            self.con.execute("DELETE FROM vec_chunks WHERE rel_path=?", (rel,))
         self.con.execute("DELETE FROM chunks WHERE rel_path=?", (rel,))
-        if self._vec is not None:
-            self.con.execute(
-                "DELETE FROM vec_chunks WHERE chunk_rowid IN "
-                "(SELECT rowid FROM chunks WHERE rel_path=?)", (rel,))
         self.con.execute("DELETE FROM files WHERE rel_path=?", (rel,))
         self.con.execute("DELETE FROM snapshots WHERE rel_path=?", (rel,))
         self.con.execute("DELETE FROM failures WHERE rel_path=?", (rel,))
@@ -156,18 +199,6 @@ class SqliteBackend:
                         "VALUES (?,?,?,?,?,?)",
                         (rel, "," + ",".join(c["tags"]) + ",", c["note_title"], c["heading_path"],
                          c["embed_text"], " ".join(search_text.tokenize(c["embed_text"]))))
-                if self._vec is not None and self._dims is not None:
-                    vectors = _Embedder.embed([c["embed_text"] for c in chunks])
-                    if len(vectors) == len(chunks):
-                        for (rowid,), vector in zip(
-                                self.con.execute(
-                                    "SELECT rowid FROM chunks WHERE rel_path=? ORDER BY rowid", (rel,)),
-                                vectors):
-                            if len(vector) == self._dims:
-                                import struct
-                                self.con.execute(
-                                    "INSERT INTO vec_chunks(embedding, chunk_rowid, rel_path) VALUES (?,?,?)",
-                                    (struct.pack(f"{self._dims}f", *vector), rowid, rel))
                 self.con.execute("INSERT OR REPLACE INTO files VALUES (?,?)", (rel, h))
             self.con.execute("INSERT OR REPLACE INTO snapshots VALUES (?,?)", (rel, raw_hash))
             self.con.execute("DELETE FROM failures WHERE rel_path=?", (rel,))
@@ -193,23 +224,126 @@ class SqliteBackend:
             if rel not in current:
                 self._forget(rel)
                 deleted += 1
+        self._sync_vec()
         self.con.execute("INSERT OR REPLACE INTO meta VALUES ('last_run', ?)", (str(time.time()),))
         self.con.commit()
         return {"changed": changed, "deleted": deleted, "total": self.count(),
                 "elapsed": round(time.time() - t0, 1), "errors": errors}
 
+    def _probe_vec_dims(self) -> int | None:
+        """Dimension of the configured model, or None when the model is unusable."""
+        try:
+            probe = _Embedder.embed(["dimension probe"])
+        except Exception as e:  # noqa: BLE001
+            self._vec_error = f"dimension probe failed: {e}"
+            return None
+        return len(probe[0]) if probe else None
+
+    def _create_vec_table(self, dims: int) -> None:
+        """Adopt ``dims`` as the vector dimension: ensure the table, persist the
+        compatibility triple (dimension, model, metric) it was built with."""
+        self._dims = dims
+        self._stale = None
+        self._vec_error = None
+        self.con.execute(_vec_ddl(dims))
+        self.con.execute("INSERT OR REPLACE INTO meta VALUES ('vec_dims', ?)", (str(dims),))
+        self.con.execute("INSERT OR REPLACE INTO meta VALUES ('vec_model', ?)", (config.EMBED_MODEL_FASTEMBED,))
+        self.con.execute("INSERT OR REPLACE INTO meta VALUES ('vec_metric', ?)", (_VEC_METRIC,))
+        self.con.commit()
+
+    def _drop_vec_orphans(self) -> set[int]:
+        """A vector whose chunk is gone — or whose chunk now carries other text (FTS5
+        reuses deleted rowids) — would serve old text as a hit for new. Deletes such
+        rows and returns the chunk rowids that still carry a vector."""
+        vec_rows = self.con.execute("SELECT rowid, chunk_rowid, rel_path FROM vec_chunks").fetchall()
+        chunk_paths = dict(self.con.execute("SELECT rowid, rel_path FROM chunks"))
+        dead = [rowid for rowid, chunk_rowid, rel_path in vec_rows
+                if chunk_paths.get(chunk_rowid) != rel_path]
+        if dead:
+            self.con.executemany("DELETE FROM vec_chunks WHERE rowid=?", [(rowid,) for rowid in dead])
+            self.con.commit()
+        return {chunk_rowid for _, chunk_rowid, rel_path in vec_rows
+                if chunk_paths.get(chunk_rowid) == rel_path}
+
+    def _note_failure(self, rel: str, error: str) -> None:
+        """Record an embedding failure where status() shows it; the note stays
+        searchable lexically and the next sync retries."""
+        self._vec_error = error
+        self.con.execute("INSERT OR REPLACE INTO failures VALUES (?,?)", (rel, error))
+        self.con.commit()
+        print(f"  !! {rel}: {error}", file=sys.stderr)
+
+    def _reembed_all(self, dims: int) -> None:
+        """Restart the vector pass from scratch around an observed dimension."""
+        self.con.execute("DROP TABLE vec_chunks")
+        self.con.execute("DELETE FROM meta WHERE key IN ('vec_dims', 'vec_model', 'vec_metric')")
+        self.con.commit()
+        self._create_vec_table(dims)
+        self._embed_missing(dims, retried=True)
+
+    def _embed_missing(self, dims: int, retried: bool = False) -> None:
+        """Embed exactly the chunks that still lack a vector, grouped per note so
+        one bad note cannot stop the others."""
+        have = self._drop_vec_orphans()
+        missing: dict[str, list] = {}
+        for rowid, rel, text in self.con.execute(
+                "SELECT rowid, rel_path, text FROM chunks ORDER BY rowid"):
+            if rowid not in have:
+                missing.setdefault(rel, []).append((rowid, text))
+        for rel, rows in missing.items():
+            try:
+                vectors = _Embedder.embed([text for _, text in rows])
+            except Exception as e:  # noqa: BLE001 — one broken note must not stop the others
+                self._note_failure(rel, f"embedding failed: {e}")
+                continue
+            if len(vectors) != len(rows) or any(len(v) != dims for v in vectors):
+                if retried:  # the model cannot make up its mind; give up for this sync
+                    self._vec_error = "model returns vectors of inconsistent dimension"
+                    continue
+                # The real dimension drifted from the stored one: rebuild the table
+                # around the observed dimension and redo the pass from scratch.
+                return self._reembed_all(len(vectors[0]) if vectors else dims)
+            self.con.executemany(
+                "INSERT INTO vec_chunks(embedding, chunk_rowid, rel_path) VALUES (?,?,?)",
+                [(struct.pack(f"{dims}f", *v), rowid, rel)
+                 for (rowid, _), v in zip(rows, vectors)])
+            self.con.commit()
+
+    def _sync_vec(self) -> None:
+        """Bring vec_chunks in line with chunks: drop a table stale by model,
+        metric or dimension drift, then backfill everything missing. Embedding
+        failures are per note (visible in status()) and never raise."""
+        if self._vec is None or _Embedder.get() is None:
+            return  # no embedder: keep whatever table exists, dense stays off
+        meta = self._vec_meta()
+        table = self._vec_table()
+        stale = self._stale or self._vec_stale_reason(meta, table)
+        dims = None if stale else meta["dims"]
+        if dims is None:
+            dims = self._probe_vec_dims()
+            if dims is None:
+                return  # unusable model: health() keeps reporting dense off
+        if stale and table:
+            self.con.execute("DROP TABLE vec_chunks")
+        if stale:
+            self.con.execute("DELETE FROM meta WHERE key IN ('vec_dims', 'vec_model', 'vec_metric')")
+            self.con.commit()
+        self._create_vec_table(dims)
+        self._embed_missing(dims)
+
     # ------------------------------------------------------------------ search
 
-    def _filters(self, tag: str | None, folder: str | None, exclude: str | None) -> tuple[str, list]:
+    def _filters(self, tag: str | None, folder: str | None, exclude: str | None,
+                 prefix: str = "") -> tuple[str, list]:
         sql, args = "", []
         if tag:
-            sql += " AND tags LIKE ?"
+            sql += f" AND {prefix}tags LIKE ?"
             args.append(f"%,{tag},%")
         if folder:
-            sql += " AND rel_path LIKE ?"
+            sql += f" AND {prefix}rel_path LIKE ?"
             args.append(folder.rstrip("/") + "%")
         if exclude:
-            sql += " AND rel_path <> ?"
+            sql += f" AND {prefix}rel_path <> ?"
             args.append(exclude)
         return sql, args
 
@@ -237,35 +371,57 @@ class SqliteBackend:
                                     [search_text.fts_query(terms, exact=False), *args2, k - len(exact)]).fetchall()
         return [*exact, *rest]
 
+    def _knn_rows(self, qbytes: bytes, k: int, where: str, args: list) -> list[tuple]:
+        """The nearest ``k`` rows surviving ``where``. sqlite-vec requires LIMIT
+        inside the KNN query itself and the filters run in the join outside it, so
+        the over-fetch grows until enough matching rows survive or the table is
+        exhausted — the result stays the true top-k among the matching rows."""
+        total = self.con.execute("SELECT count(*) FROM vec_chunks").fetchone()[0]
+        if not total:
+            return []
+        sql = ("SELECT k.chunk_rowid, c.rel_path, c.note_title, c.heading_path, c.text, c.tokens, k.distance "
+               "FROM (SELECT chunk_rowid, distance FROM vec_chunks WHERE embedding MATCH ? "
+               "ORDER BY distance LIMIT ?) k "
+               "JOIN chunks c ON k.chunk_rowid = c.rowid" + where + " ORDER BY k.distance")
+        limit = max(k * 4, 50)
+        while True:
+            rows = self.con.execute(sql, [qbytes, limit, *args]).fetchall()
+            if len(rows) >= k or limit >= total:
+                return rows
+            limit = min(limit * 4, total)
+
     def _dense(self, query: str, k: int, tag, folder, exclude) -> list[tuple]:
         """Dense KNN rows: [(chunk_rowid, rel_path, note_title, heading_path, text, tokens, distance)]."""
         if self._vec is None or self._dims is None:
             return []
-        vectors = _Embedder.embed([query])
+        try:
+            vectors = _Embedder.embed([query])
+        except Exception:  # noqa: BLE001 — a failing embedder must not break lexical search
+            return []
         if not vectors or len(vectors[0]) != self._dims:
             return []
-        import struct
         qbytes = struct.pack(f"{self._dims}f", *vectors[0])
-        # sqlite-vec requires LIMIT inside the KNN query itself; over-fetch so filters
-        # can cut without starving the list.
-        limit = max(k * 4, 50)
-        # KNN subquery with LIMIT first, then JOIN + filters outside.
-        sql = ("SELECT k.chunk_rowid, c.rel_path, c.note_title, c.heading_path, c.text, c.tokens, k.distance "
-               "FROM (SELECT chunk_rowid, distance FROM vec_chunks WHERE embedding MATCH ? ORDER BY distance LIMIT ?) k "
-               "JOIN chunks c ON k.chunk_rowid = c.rowid")
-        args: list = [qbytes, limit]
-        where = ""
-        if tag:
-            where += " AND c.tags LIKE ?"
-            args.append(f"%,{tag},%")
-        if folder:
-            where += " AND c.rel_path LIKE ?"
-            args.append(folder.rstrip("/") + "%")
-        if exclude:
-            where += " AND c.rel_path <> ?"
-            args.append(exclude)
-        sql += where + " ORDER BY k.distance"
-        return self.con.execute(sql, args).fetchall()
+        where, args = self._filters(tag, folder, exclude, prefix="c.")
+        return self._knn_rows(qbytes, k, where, args)
+
+    def _fused_hits(self, lexical_rows: list, dense_rows: list, terms: list[str]) -> list[Hit]:
+        """Fuse the two recall lists by rowid — a chunk found by both gets both ranks."""
+        lex_by_rowid = {r[0]: (rank, r) for rank, r in enumerate(lexical_rows, 1)}
+        den_by_rowid = {r[0]: (rank, r) for rank, r in enumerate(dense_rows, 1)}
+        hits: list[Hit] = []
+        for rowid in set(lex_by_rowid) | set(den_by_rowid):
+            lex = lex_by_rowid.get(rowid)
+            den = den_by_rowid.get(rowid)
+            source = (lex or den)[1]
+            matched = search_text.matched(terms, source[5].split()) if terms else []
+            hits.append(Hit(
+                payload={"file_path": source[1], "note_title": source[2],
+                         "heading_path": source[3], "text": source[4]},
+                score=round(fuse(lex[0] if lex else None, den[0] if den else None), 4),
+                lexical_rank=lex[0] if lex else None,
+                dense_rank=den[0] if den else None,
+                matched_terms=matched))
+        return hits
 
     def search(self, query: str, k: int, *, tag: str | None = None,
                folder: str | None = None, exclude: str | None = None) -> list[Hit]:
@@ -280,25 +436,7 @@ class SqliteBackend:
         dense_rows = self._dense(query, k * 3, tag, folder, exclude) if self._vec is not None else []
         if not lexical_rows and not dense_rows:
             return []
-
-        # Fuse by rowid: a chunk found by both lists gets both ranks.
-        lex_by_rowid = {r[0]: (rank, r) for rank, r in enumerate(lexical_rows, 1)}
-        den_by_rowid = {r[0]: (rank, r) for rank, r in enumerate(dense_rows, 1)}
-        all_rowids = set(lex_by_rowid) | set(den_by_rowid)
-
-        hits: list[Hit] = []
-        for rowid in all_rowids:
-            lex = lex_by_rowid.get(rowid)
-            den = den_by_rowid.get(rowid)
-            source = (lex or den)[1]
-            matched = search_text.matched(terms, source[5].split()) if terms else []
-            hits.append(Hit(
-                payload={"file_path": source[1], "note_title": source[2],
-                         "heading_path": source[3], "text": source[4]},
-                score=round(fuse(lex[0] if lex else None, den[0] if den else None), 4),
-                lexical_rank=lex[0] if lex else None,
-                dense_rank=den[0] if den else None,
-                matched_terms=matched))
+        hits = self._fused_hits(lexical_rows, dense_rows, terms)
         hits.sort(key=lambda h: (-h.fused_score, h.payload["file_path"], h.payload.get("idx", 0)))
         return hits[:k]
 
@@ -317,7 +455,7 @@ class SqliteBackend:
 
     def reset(self) -> None:
         self.con.execute("DELETE FROM chunks")
-        if self._vec is not None:
+        if self._vec is not None and self._vec_table():
             self.con.execute("DELETE FROM vec_chunks")
         self.con.execute("DELETE FROM files")
         self.con.execute("DELETE FROM meta")
@@ -325,8 +463,43 @@ class SqliteBackend:
         self.con.execute("DELETE FROM failures")
         self.con.commit()
 
+    def _vec_counts(self) -> dict:
+        """The numbers behind ``dense``: vectors stored, chunks still missing one,
+        orphaned vectors."""
+        vec_rows = (self.con.execute("SELECT chunk_rowid, rel_path FROM vec_chunks").fetchall()
+                    if self._vec_table() else [])
+        chunk_paths = dict(self.con.execute("SELECT rowid, rel_path FROM chunks"))
+        healthy = sum(1 for chunk_rowid, rel_path in vec_rows
+                      if chunk_paths.get(chunk_rowid) == rel_path)
+        if self._dims is not None:
+            have = {chunk_rowid for chunk_rowid, rel_path in vec_rows
+                    if chunk_paths.get(chunk_rowid) == rel_path}
+            missing = sum(1 for rowid in chunk_paths if rowid not in have)
+        elif not self._vec_table():
+            missing = len(chunk_paths)  # vectors were never built: every chunk is missing
+        else:
+            missing = None  # stale table: unknown until the rebuild
+        return {"dense_vectors": len(vec_rows), "dense_missing": missing,
+                "dense_orphans": len(vec_rows) - healthy}
+
+    def _dense_health(self) -> dict:
+        """``dense`` stays a boolean — recall complete and compatible; the numbers
+        beside it explain a False: the stale reason, chunks still missing a vector,
+        orphaned vectors, the last embedding error."""
+        if self._vec is None:
+            return {"dense": False, "dense_stale": None, "dense_missing": None,
+                    "dense_orphans": 0, "dense_vectors": 0, "dense_error": None}
+        counts = self._vec_counts()
+        # `_model` None with `_failed` set means a load already failed; checking the
+        # flags directly avoids triggering another (possibly downloading) load here.
+        broken = _Embedder._model is None and _Embedder._failed
+        return {"dense": self._dims is not None and self._stale is None and not broken
+                        and counts["dense_missing"] == 0 and counts["dense_orphans"] == 0,
+                "dense_stale": self._stale, **counts,
+                "dense_error": self._vec_error or ("fastembed unavailable" if broken else None)}
+
     def health(self) -> dict:
-        return {"backend": NAME, "db": str(self.path), "chunks": self.count(),
-                "dense": self._vec is not None and self._dims is not None,
-                "infra": "none", **{k: v for k, v in self.status().items()
-                                    if k in ("notes_on_disk", "notes_indexed", "last_run")}}
+        return {"backend": NAME, "db": str(self.path), "chunks": self.count(), "infra": "none",
+                **self._dense_health(),
+                **{k: v for k, v in self.status().items()
+                   if k in ("notes_on_disk", "notes_indexed", "last_run")}}
