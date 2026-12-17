@@ -598,6 +598,40 @@ try:
           str([(row[1], round(row[6], 4)) for row in rows10]))
     check("search agrees with the cosine order",
           paths_of(b10.search("qmark", 5))[:1] == ["m0.md"], str(paths_of(b10.search("qmark", 5))))
+
+    # sqlite-vec limits KNN requests to 4096 even when the table is much smaller.
+    try:
+        large_request = paths_of(b10.search("qmark", 1920))
+    except Exception as error:
+        large_request = str(error)
+    check("a large candidate request still returns the two cosine-ranked notes",
+          large_request == ["m0.md", "m1.md"], str(large_request))
+
+    vault = scenedir("v11")
+    dnote(vault, "selected.md", "# Selected\n\nt1mark here.\n", tags=["selected"])
+    b11 = SqliteBackend(TD / "v11.db")
+    b11.sync()
+    with b11.con:
+        for i in range(4096):
+            rel = f"decoy-{i:04d}.md"
+            rowid = b11.con.execute(
+                "INSERT INTO chunks(rel_path,tags,note_title,heading_path,text,tokens) "
+                "VALUES (?,?,?,?,?,?)", (rel, ",decoy,", rel, "", "decoy", "decoy")).lastrowid
+            b11.con.execute(
+                "INSERT INTO vec_chunks(embedding,chunk_rowid,rel_path) VALUES (?,?,?)",
+                (struct.pack("8f", *q), rowid, rel))
+    try:
+        beyond_cap = paths_of(b11.search("qmark", 5, tag="selected"))
+    except Exception as error:
+        beyond_cap = str(error)
+    check("a filtered semantic hit beyond 4096 global neighbours remains reachable",
+          beyond_cap == ["selected.md"], str(beyond_cap))
+    try:
+        all_dense = set(dense_paths(b11, "qmark", k=5000))
+    except Exception as error:
+        all_dense = {str(error)}
+    check("a dense request larger than 4096 returns every available note",
+          all_dense == {rel for _, rel in chunk_rows(b11)}, str(len(all_dense)))
 finally:
     _Embedder._model, _Embedder._failed, config.SQLITE_VEC = _ORIG[0], _ORIG[1], _ORIG[2]
     config.EMBED_MODEL_FASTEMBED, config.VAULT = _ORIG[3], _ORIG[4]
