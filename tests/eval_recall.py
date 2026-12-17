@@ -1,4 +1,4 @@
-"""Recall evaluation of `semantic_search` against a frozen golden set (eval/queries.json).
+"""Recall evaluation of `semantic_search` against a frozen golden set (~/.config/cog-brain/eval/queries.json).
 
 Read-only on the vault: the harness only searches. It writes `last_run.json` next to the
 golden set and never a note.
@@ -24,6 +24,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[1]
+GOLDEN_SET = Path.home() / ".config" / "cog-brain" / "eval" / "queries.json"  # private: never tracked
 KINDS = ("title", "lexical", "morphology", "semantic")
 CUTS = (1, 5, 20)
 K = CUTS[-1]
@@ -85,7 +86,7 @@ def _check_paths(items: list[dict], vault: Path) -> None:
 
 
 def _audit(items: list[dict], chunking, frontmatter) -> list[str]:
-    """One line per golden-set rule an item breaks (eval/README.md, "How each kind is built")."""
+    """One line per golden-set rule an item breaks (eval/README.md, "Building a golden set")."""
     notes: dict[str, dict] = {}
     df: Counter = Counter()
     for path, rel in chunking.iter_notes():
@@ -243,8 +244,8 @@ def main(argv: list[str] | None = None) -> int:
                         help="memory backend (default: the installed config)")
     parser.add_argument("--state-dir",
                         help="index and manifest location; point it at a temp dir for a temp vault")
-    parser.add_argument("--queries", type=Path, default=REPO / "eval" / "queries.json",
-                        help="golden set (default: eval/queries.json)")
+    parser.add_argument("--queries", type=Path, default=GOLDEN_SET,
+                        help="golden set (default: ~/.config/cog-brain/eval/queries.json; private, never tracked)")
     parser.add_argument("--audit", action="store_true",
                         help="check the golden set against its construction rules; no search")
     args = parser.parse_args(argv)
