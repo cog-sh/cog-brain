@@ -11,8 +11,8 @@
 - MCP перестал быть обязательной зависимостью установки и runtime; существующие MCP-клиенты получают именованную подсказку и миграцию, а не traceback.
 - По ходу работы найдены и закрыты ещё восемь дефектов вне списка аудита — раздел «Найдено сверх списка»: среди них жёсткий лимит sqlite-vec на KNN `k` (ронял lifecycle/scoped-поиск на реальном индексе) и подмена реальной модели fake embeddings в сравнительном harness.
 - Qdrant дозамерен во втором прогоне, когда endpoint включили: r@1 0.675, r@5 0.700, r@20 0.900, MRR 0.709 — лучший r@1 и r@20, r@5 ниже sqlite-hybrid.
-- F10 закрыт решением владельца: golden set вынесен из репозитория, история переписана и принудительно запушена (`origin/main` = `0aa60d5`). 11 коммитов этой работы лежат поверх локально, без push, и ждут внешнего ревью.
-- Коммиты поверх переписанного baseline: `fix(sqlite): keep dense vectors consistent with chunks`; `fix(search): one ranking pipeline for Brain.search and semantic_search`; `build!: make mcp an optional extra`; `test(eval): comparative benchmark harness with MRR, latency and redacted artifacts`; `fix(sqlite): invalidate vectors written while disabled, repair duplicates`; `fix(sqlite): honour sqlite-vec's 4096 KNN limit without losing scoped hits` (+ regression checks отдельным коммитом); `fix(search): scoped reranking sees the same candidate pool as unscoped`; `fix(install): every emitted MCP launcher pins mcp`; `feat(hook): lifecycle recall uses the sqlite index (F9)`; этот отчёт. Публичный tip — `chore(eval)!: move the golden set out of the repository` поверх переписанного `f29bc63` (`f05360b`).
+- F10 закрыт решением владельца: golden set вынесен из репозитория, история переписана и принудительно запушена (`0aa60d5` — переписанный baseline плюс `chore(eval)!`). Коммиты этой работы запушены поверх по команде владельца (`git push origin main`, fast-forward).
+- Коммиты поверх переписанного baseline: `fix(sqlite): keep dense vectors consistent with chunks`; `fix(search): one ranking pipeline for Brain.search and semantic_search`; `build!: make mcp an optional extra`; `test(eval): comparative benchmark harness with MRR, latency and redacted artifacts`; `fix(sqlite): invalidate vectors written while disabled, repair duplicates`; `fix(sqlite): honour sqlite-vec's 4096 KNN limit without losing scoped hits` (+ regression checks отдельным коммитом); `fix(search): scoped reranking sees the same candidate pool as unscoped`; `fix(install): every emitted MCP launcher pins mcp`; `feat(hook): lifecycle recall uses the sqlite index (F9)`; этот отчёт. Переписанный baseline: `f29bc63` → `f05360b`.
 
 ## Findings
 
@@ -134,7 +134,7 @@ Baseline `Brain.search(project=…)` брал `backend.search(query, max(limit*5
 
 - golden set перенесён из репозитория в `~/.config/cog-brain/eval/queries.json` (sha256 `7c9fc1e7…dc638` без изменений; `--queries` перекрывает); harness по умолчанию читает его оттуда и пишет `last_run.json` рядом, вне репозитория;
 - `eval/queries.json`, `eval/last_run.json` и старый `eval/README.md` с примерами удалены из всей истории (`git filter-repo`: `--invert-paths` по трём путям, домашний путь заменён на `~`);
-- история переписана и принудительно запушена: `origin/main` = `0aa60d5` — 19 переписанных коммитов плюс `chore(eval)!: move the golden set out of the repository`; 11 коммитов этой работы лежат поверх локально и ждут ревью;
+- история переписана и принудительно запушена: `0aa60d5` — 19 переписанных коммитов плюс `chore(eval)!: move the golden set out of the repository`; коммиты этой работы запушены поверх по команде владельца (fast-forward);
 - проверка переписанной истории: 156 blobs, ни одного имени из golden set, ни одного запроса, ни одного домашнего пути;
 - fork'ов и pull request'ов у репозитория нет.
 
