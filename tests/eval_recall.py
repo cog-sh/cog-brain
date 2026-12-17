@@ -1,7 +1,9 @@
 """Recall evaluation of `semantic_search` against a frozen golden set (~/.config/cog-brain/eval/queries.json).
 
 Read-only on the vault: the harness only searches. It writes `last_run.json` next to the
-golden set and never a note.
+golden set and never a note. The written file is redacted: no absolute path, no home
+directory, no note names (`vault` is the basename, `queries` the repo-relative path, items
+carry only query/kind/rank); the console keeps the per-item top-5 evidence.
 
     uv run python tests/eval_recall.py                                  # live vault, installed config
     uv run python tests/eval_recall.py --vault /tmp/v --backend markdown  # temp vault
@@ -10,15 +12,20 @@ golden set and never a note.
 Run it as its own process: `cog_brain.config` freezes vault and backend at import, so
 `--vault/--backend/--state-dir` are ignored inside a process that already imported cog_brain.
 
+Every query is timed: the first query reports the cold latency, the rest the warm p50/p95.
+The table adds MRR — the mean reciprocal rank of the first expected note.
+
 Exit code: 1 only when overall recall@5 is below the proposed floor, else 0. An invalid
 golden set or a failing backend exits 2. `--audit` exits 1 when an item breaks its rule.
 """
 import argparse
 import hashlib
 import json
+import math
 import os
 import re
 import sys
+import time
 from collections import Counter
 from datetime import datetime, timezone
 from pathlib import Path
@@ -162,26 +169,48 @@ def _recall(records: list[dict]) -> dict[str, dict]:
         rows = records if kind == "overall" else [r for r in records if r["kind"] == kind]
         if rows:
             hits = [sum(r["rank"] is not None and r["rank"] <= cut for r in rows) for cut in CUTS]
+            mrr = sum(1 / r["rank"] for r in rows if r["rank"]) / len(rows)
             table[kind] = {"n": len(rows), **{f"recall@{cut}": round(hit / len(rows), 4)
-                                               for cut, hit in zip(CUTS, hits)}}
+                                              for cut, hit in zip(CUTS, hits)}, "mrr": round(mrr, 4)}
     return table
+
+
+def _percentile(samples: list[float], share: float) -> float:
+    """Nearest-rank percentile of wall-clock milliseconds."""
+    ordered = sorted(samples)
+    return ordered[min(len(ordered) - 1, max(0, math.ceil(share * len(ordered)) - 1))]
+
+
+def _repo_rel(path: Path) -> str:
+    """The golden-set location as the repo-relative path, or the bare name outside the repo."""
+    try:
+        return path.resolve().relative_to(REPO).as_posix()
+    except ValueError:
+        return path.name
 
 
 def _run(items: list[dict], queries: Path, config, operations) -> tuple[dict, Path]:
     records, hits_total, with_why = [], 0, 0
+    cold_ms, warm_ms = None, []
     for item in items:
+        started = time.perf_counter()
         try:
             raw = operations.semantic_search(item["query"], k=K, chunks_per_note=1)
         except Exception as error:  # noqa: BLE001 — a dead backend is not a recall number
             raise EvalError(f"semantic_search failed on {item['query']!r}: "
                             f"{type(error).__name__}: {error}") from error
+        elapsed_ms = (time.perf_counter() - started) * 1000
         if raw.startswith("error:"):
             raise EvalError(f"semantic_search rejected {item['query']!r}: {raw}")
         hits = json.loads(raw)
         paths = [hit.get("file_path") for hit in hits]
         rank = next((i for i, path in enumerate(paths, 1) if path in item["expect"]), None)
+        if cold_ms is None:
+            cold_ms = elapsed_ms  # the first query pays for backend init, the rest do not
+        else:
+            warm_ms.append(elapsed_ms)
         records.append({"query": item["query"], "kind": item["kind"], "expect": item["expect"],
-                        "rank": rank, "top": paths[:TOP_SHOWN]})
+                        "rank": rank, "top": paths[:TOP_SHOWN], "ms": round(elapsed_ms, 1)})
         hits_total += len(hits)
         with_why += sum(isinstance(hit.get("why"), dict) and bool(hit["why"]) for hit in hits)
     table = _recall(records)
@@ -193,8 +222,8 @@ def _run(items: list[dict], queries: Path, config, operations) -> tuple[dict, Pa
     floor = sum(cuts[5] * table[kind]["n"] for kind, cuts in PROPOSED.items() if kind in table) / overall["n"]
     report = {
         "generated_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
-        "vault": str(config.VAULT), "backend": config.BACKEND, "k": K, "chunks_per_note": 1,
-        "queries": str(queries),
+        "vault": config.VAULT.name, "backend": config.BACKEND, "k": K, "chunks_per_note": 1,
+        "queries": _repo_rel(queries),
         "queries_sha256": hashlib.sha256(queries.read_bytes()).hexdigest(),
         "index": {key: stats.get(key) for key in
                   ("backend", "notes_on_disk", "notes_indexed", "last_run", "stale_count", "state")},
@@ -203,11 +232,18 @@ def _run(items: list[dict], queries: Path, config, operations) -> tuple[dict, Pa
         "overall_floor_at5": round(floor, 4),
         "hits": hits_total, "hits_with_why": with_why,
         "why_rate": round(with_why / hits_total, 4) if hits_total else 0.0,
+        "latency": {"cold_ms": round(cold_ms, 1),
+                    "warm_p50_ms": round(_percentile(warm_ms, 0.50) if warm_ms else cold_ms, 1),
+                    "warm_p95_ms": round(_percentile(warm_ms, 0.95) if warm_ms else cold_ms, 1)},
         "verdict": "pass" if overall["recall@5"] >= floor else "fail",
         "items": records,
     }
     out = queries.parent / "last_run.json"
-    out.write_text(json.dumps(report, ensure_ascii=False, indent=1) + "\n", encoding="utf-8")
+    # Redaction: the run file is tracked in a public repo, so it carries no home path, no
+    # absolute path and no note names — the console keeps the per-item `top` evidence.
+    public = {**report, "items": [{"query": r["query"], "kind": r["kind"], "rank": r["rank"]}
+                                  for r in records]}
+    out.write_text(json.dumps(public, ensure_ascii=False, indent=1) + "\n", encoding="utf-8")
     return report, out
 
 
@@ -216,9 +252,10 @@ def _print_report(report: dict, out: Path) -> None:
     print(f"cog-brain recall eval: backend={report['backend']} vault={report['vault']}")
     print(f"index: {index.get('notes_indexed')}/{index.get('notes_on_disk')} notes indexed, "
           f"last run {index.get('last_run') or 'never'}, stale={index.get('stale_count')} ({index.get('state')})")
-    print(f"\n{'kind':<11}{'n':>4}" + "".join(f"{f'recall@{cut}':>11}" for cut in CUTS))
+    print(f"\n{'kind':<11}{'n':>4}" + "".join(f"{f'recall@{cut}':>11}" for cut in CUTS) + f"{'mrr':>9}")
     for kind, row in report["recall"].items():
-        print(f"{kind:<11}{row['n']:>4}" + "".join(f"{row[f'recall@{cut}']:>11.3f}" for cut in CUTS))
+        print(f"{kind:<11}{row['n']:>4}" + "".join(f"{row[f'recall@{cut}']:>11.3f}" for cut in CUTS)
+              + f"{row['mrr']:>9.3f}")
     print("\nproposed floors (eval/README.md):")
     for key, target in report["proposed"].items():
         kind, cut = key.split("@")
@@ -226,6 +263,9 @@ def _print_report(report: dict, out: Path) -> None:
         print(f"  {key:<13}{value:>7.3f} {'>=' if value >= target else '< '} {target:.2f}  "
               f"{'ok' if value >= target else 'BELOW'}")
     print(f"\nwhy: present on {report['hits_with_why']} of {report['hits']} hits ({report['why_rate']:.1%})")
+    latency = report["latency"]
+    print(f"latency: cold {latency['cold_ms']:.1f} ms, warm p50 {latency['warm_p50_ms']:.1f} ms / "
+          f"p95 {latency['warm_p95_ms']:.1f} ms (first query cold, rest warm)")
     missed = [r for r in report["items"] if r["rank"] is None or r["rank"] > 5]
     if missed:
         print("\nnot in the top 5:")

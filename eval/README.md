@@ -1,7 +1,8 @@
 # Recall eval
 
 A recall benchmark for the retrieval path (`operations.semantic_search`): a **golden set** of
-queries, each with the notes it must find, and a harness that runs it (`tests/eval_recall.py`).
+queries, each with the notes it must find, a harness that runs it (`tests/eval_recall.py`) and
+a comparative driver for several backends (`tests/eval_compare.py`).
 
 ## The golden set is private
 
@@ -24,8 +25,9 @@ The plain run searches every query with `k=20` and `chunks_per_note=1`, times ev
 (first = cold, rest = warm) and prints recall@1/@5/@20 and MRR per kind and overall, the warm
 p50/p95 latency and the rate of hits that carry a `why` dict. It writes `last_run.json` next
 to the golden set: no absolute path (`vault` is the vault's basename, `queries` the path
-relative to the repository), and per item only `query`, `kind` and `rank`; the console output
-keeps the per-item top-5 evidence for local reading.
+relative to the repository when it is inside it, else its file name), and per item only
+`query`, `kind` and `rank`; the console output keeps the per-item top-5 evidence for local
+reading.
 
 | Exit code | Meaning |
 |---|---|
@@ -126,3 +128,30 @@ recall@5 0.500 every time. Each leg is deterministic by itself; the fused list i
 RRF gives points that sit at the same rank in one leg the same score and Qdrant returns such
 ties in arbitrary order. An item on a cut can flip between runs, so read a difference of one
 item as noise.
+
+## Comparing backends (tests/eval_compare.py)
+
+```bash
+uv run python tests/eval_compare.py --collection cog_brain_eval_scratch --repo ~/CODES/h/cog-brain
+uv run python tests/eval_compare.py --vault /tmp/v --queries /tmp/v/queries.json
+```
+
+One frozen vault and golden set (default: the private golden set); every backend runs in its
+own subprocess, because `cog_brain.config` freezes at import. `sqlite-lexical`
+(`COG_BRAIN_SQLITE_VEC=false`) and `sqlite-hybrid` (dense leg on the real local fastembed
+model — the offline self-check opts into a deterministic fake embedder by setting
+`COG_BRAIN_EVAL_FAKE_EMBEDDER=1`) build their indexes with `python -m cog_brain.indexer --full`
+into `--state-dir` (default: a fresh tempdir); `markdown-lexical` needs no index; `qdrant` runs
+only with `--collection`, only when the configured Qdrant and Ollama endpoints answer within
+2 s (docker is never started), never under the configured collection name, and its scratch
+collection is deleted afterwards. The vault is read-only throughout.
+
+Metrics per backend: recall@1/5/20 and MRR per kind and overall, cold and warm p50/p95 query
+latency, index build time, project-scoped vs unscoped recall@5 (`Brain.search` with the
+expected note's `project` frontmatter value or first tag as identity; items without an
+identity are reported as not scoped), and — with `--repo` — the lifecycle context-injection
+cost of `hook_context` (lexical, as shipped) and `Brain().context(lexical=False)`: cold and
+warm wall time, packet chars, estimated tokens.
+
+Output: one comparison table on stdout, one aggregated JSON at `--out` (default: a tempdir
+file). The JSON holds numbers only — no paths, no note names, no query texts.
