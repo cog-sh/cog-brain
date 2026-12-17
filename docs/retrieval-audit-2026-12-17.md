@@ -10,8 +10,9 @@
 - Исправлено в `backends/sqlite.py`: orphan vectors (F1), несохраняемая совместимость модели (F2), отсутствие backfill (F3), слепой `health()` (F4), неизоляция ошибок embedding (F5), L2 вместо заявленного cosine (F6), starvation фильтрованного KNN (F7, backend). В API: starvation project-scoping (F7, API) и расхождение ranking/provenance/reranking (F8).
 - MCP перестал быть обязательной зависимостью установки и runtime; существующие MCP-клиенты получают именованную подсказку и миграцию, а не traceback.
 - По ходу работы найдены и закрыты ещё восемь дефектов вне списка аудита — раздел «Найдено сверх списка»: среди них жёсткий лимит sqlite-vec на KNN `k` (ронял lifecycle/scoped-поиск на реальном индексе) и подмена реальной модели fake embeddings в сравнительном harness.
-- Qdrant в benchmark не участвовал: endpoint недоступен, docker daemon не запускался.
-- Коммиты на `main` поверх baseline (локально, без push): `fix(sqlite): keep dense vectors consistent with chunks`; `fix(search): one ranking pipeline for Brain.search and semantic_search`; `build!: make mcp an optional extra`; `test(eval): comparative benchmark harness with MRR, latency and redacted artifacts`; `fix(sqlite): invalidate vectors written while disabled, repair duplicates`; `fix(sqlite): honour sqlite-vec's 4096 KNN limit without losing scoped hits` (+ regression checks отдельным коммитом); `fix(search): scoped reranking sees the same candidate pool as unscoped`; `fix(install): every emitted MCP launcher pins mcp`; `feat(hook): lifecycle recall uses the sqlite index (F9)`; этот отчёт.
+- Qdrant дозамерен во втором прогоне, когда endpoint включили: r@1 0.675, r@5 0.700, r@20 0.900, MRR 0.709 — лучший r@1 и r@20, r@5 ниже sqlite-hybrid.
+- F10 закрыт решением владельца: golden set вынесен из репозитория, история переписана и принудительно запушена (`origin/main` = `0aa60d5`). 11 коммитов этой работы лежат поверх локально, без push, и ждут внешнего ревью.
+- Коммиты поверх переписанного baseline: `fix(sqlite): keep dense vectors consistent with chunks`; `fix(search): one ranking pipeline for Brain.search and semantic_search`; `build!: make mcp an optional extra`; `test(eval): comparative benchmark harness with MRR, latency and redacted artifacts`; `fix(sqlite): invalidate vectors written while disabled, repair duplicates`; `fix(sqlite): honour sqlite-vec's 4096 KNN limit without losing scoped hits` (+ regression checks отдельным коммитом); `fix(search): scoped reranking sees the same candidate pool as unscoped`; `fix(install): every emitted MCP launcher pins mcp`; `feat(hook): lifecycle recall uses the sqlite index (F9)`; этот отчёт. Публичный tip — `chore(eval)!: move the golden set out of the repository` поверх переписанного `f29bc63` (`f05360b`).
 
 ## Findings
 
@@ -27,7 +28,7 @@
 | F7 API | project filter после global pool | подтверждён | `api.py:128`, `:134-136` | `tests/test_retrieval_parity.py` | `rank_candidates(keep=…)` |
 | F8 | Brain.search ≠ semantic_search | подтверждён | `api.py:109-147`, `operations.py:369-425` | то же | один pipeline `operations.rank_candidates` |
 | F9 | lifecycle recall `lexical=True` | подтверждён | `integration.py:23` | `tests/test_lifecycle_recall.py` | по замеру, раздел Phase 4 |
-| F10 | публичные eval artifacts раскрывают vault | подтверждён | репозиторий PUBLIC; `eval/queries.json`, `eval/last_run.json` | `tests/test_eval_harness.py` | redaction в harness; остальное — решение владельца |
+| F10 | публичные eval artifacts раскрывают vault | подтверждён | репозиторий PUBLIC; в истории `eval/queries.json`, `eval/last_run.json`, `eval/README.md` | `tests/test_eval_harness.py` | golden set вне репозитория, история переписана и запушена |
 
 Ни один finding не отвергнут.
 
@@ -124,12 +125,20 @@ Baseline `Brain.search(project=…)` брал `backend.search(query, max(limit*5
 
 ### F10 — публичные eval artifacts
 
-`gh repo view cog-sh/cog-brain --json visibility` → `PUBLIC`. В git отслеживаются `eval/queries.json` и `eval/last_run.json`.
+`gh repo view cog-sh/cog-brain --json visibility` → `PUBLIC`. До переписывания истории в git отслеживались `eval/queries.json` и `eval/last_run.json`.
 
-- `eval/queries.json`: 40 запросов, 45 `expect`-записей, 45 имён заметок: 4 корпоративные в `📁 projects/🗑 work-old/`, 6 личных в `📁 home/` и `📁 templates/`, 35 заголовков root-заметок DevOps/SRE; тексты запросов описывают темы работы владельца.
-- `eval/last_run.json`: абсолютные домашние пути (`/Users/…/SECOND_BRAIN`, `/Users/…/cog-brain/eval/queries.json`), `items[].top` — 200 путей результатов, 155 имён заметок сверх golden set (включая номера корпоративных тикетов), размер индекса.
+- `eval/queries.json`: 40 запросов, 45 `expect`-записей, 45 имён заметок: 4 корпоративные во вложенных папках проектов, 6 личных в домашней папке, 35 заголовков root-заметок DevOps/SRE; тексты запросов описывают темы работы владельца.
+- `eval/last_run.json`: абсолютные домашние пути, `items[].top` — 200 путей результатов, 155 имён заметок сверх golden set (включая номера корпоративных тикетов), размер индекса.
 
-Сделано: harness больше не пишет абсолютные пути и `top` в `last_run.json`; сравнительный отчёт содержит только числа. Не сделано и требует решения владельца: сам golden set и история git уже публичны — перенос golden set из публичного репозитория или rewrite history.
+Решение владельца (2026-12-17): rewrite history. Сделано:
+
+- golden set перенесён из репозитория в `~/.config/cog-brain/eval/queries.json` (sha256 `7c9fc1e7…dc638` без изменений; `--queries` перекрывает); harness по умолчанию читает его оттуда и пишет `last_run.json` рядом, вне репозитория;
+- `eval/queries.json`, `eval/last_run.json` и старый `eval/README.md` с примерами удалены из всей истории (`git filter-repo`: `--invert-paths` по трём путям, домашний путь заменён на `~`);
+- история переписана и принудительно запушена: `origin/main` = `0aa60d5` — 19 переписанных коммитов плюс `chore(eval)!: move the golden set out of the repository`; 11 коммитов этой работы лежат поверх локально и ждут ревью;
+- проверка переписанной истории: 156 blobs, ни одного имени из golden set, ни одного запроса, ни одного домашнего пути;
+- fork'ов и pull request'ов у репозитория нет.
+
+Не удаляется force-push'ом: старые коммиты остаются доступны на GitHub по SHA до сборки мусора — нужен запрос в GitHub Support. Вне scope переписывания и осталось как есть: `tests/test_server.py` и `tests/probe_e2e.py` ссылаются на личные учебные заметки владельца (корпоративных данных в них нет), а коммиты несут email автора. Backup прежней истории — `cog-brain-pre-rewrite-2026-12-17.bundle` рядом с репозиторием; он содержит private-файлы.
 
 ## Найдено сверх списка
 
@@ -172,7 +181,7 @@ Baseline `Brain.search(project=…)` брал `backend.search(query, max(limit*5
 
 ## Phase 4 — benchmark
 
-Метод: два frozen-снапшота vault (копии только для чтения; 631 индексируемая заметка, 1874 chunk, одинаковый SHA256 корпуса в обоих запусках), один frozen golden set `eval/queries.json` (sha256 `7c9fc1e7…dc638`, 40 запросов), каждый backend — отдельный subprocess. `sqlite-hybrid` — реальная модель `sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2` (384 dims). Команда:
+Метод: два frozen-снапшота vault (копии только для чтения; 631 индексируемая заметка, 1874 chunk, одинаковый SHA256 корпуса в обоих запусках), один и тот же private golden set (40 запросов, sha256 `7c9fc1e7…dc638`), каждый backend — отдельный subprocess. `sqlite-hybrid` — реальная модель `sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2` (384 dims). Команда:
 
 ```
 .venv/bin/python tests/eval_compare.py --vault <snapshot> --repo . --state-dir <run> --out <run>.json --collection cog_brain_phase4_scratch
@@ -186,10 +195,25 @@ Baseline `Brain.search(project=…)` брал `backend.search(query, max(limit*5
 | qdrant | — | — | — | — | — | — | — | — | — |
 
 - Recall детерминирован между запусками (колонки recall и MRR совпали). Latency — первый запрос в свежем процессе на занятой машине; разбег между запусками — шум. Cold у hybrid — загрузка fastembed, которую платит каждый новый процесс с dense-поиском.
-- По типам запросов (`eval/last_run.json`, sqlite-hybrid): title 1.000@1 и @5, lexical 1.000@5, morphology 0.625@5, semantic 0.333@5; overall recall@5 0.725 ниже предложенного порога 0.755. Это измерение, а не изменение: morphology и semantic порог не достигают.
+- По типам запросов (`last_run.json` sqlite-hybrid, файл вне репозитория): title 1.000@1 и @5, lexical 1.000@5, morphology 0.625@5, semantic 0.333@5; overall recall@5 0.725 ниже предложенного порога 0.755. Это измерение, а не изменение: morphology и semantic порог не достигают.
 - Project-scoped: project identity есть только у 7 из 40 items (33 не scoped), поэтому comparison стоит на 7 точках: hybrid 1.000 против 0.857 unscoped, lexical backends 0.857 и 0.857.
 - No-op incremental sync (стоимость каждого `write_note(auto_index=True)`): 430 ms (FTS-only), 990 ms (hybrid).
-- Qdrant: endpoint не ответил за 2 s, docker не запускался.
+- Qdrant в этих двух запусках не участвовал: endpoint был выключен, docker не запускался.
+
+Второй прогон — когда endpoint включили, на живом vault (632 заметки, 1875 chunk, тот же golden set, один запуск; `--collection cog_brain_phase4_scratch`, scratch collection удалена):
+
+```
+.venv/bin/python tests/eval_compare.py --vault ~/SECOND_BRAIN --repo . --state-dir <run> --out <run>/compare.json --collection cog_brain_phase4_scratch
+```
+
+| backend | r@1 | r@5 | r@20 | MRR | cold ms | warm p50 / p95 ms | build s | scope@5 | plain@5 |
+|---|---|---|---|---|---|---|---|---|---|
+| sqlite-lexical | 0.575 | 0.650 | 0.700 | 0.598 | 76.4 | 76.6 / 86.9 | 1.4 | 0.857 | 0.857 |
+| sqlite-hybrid | 0.600 | 0.725 | 0.775 | 0.650 | 804.1 | 93.8 / 110.1 | 30.3 | 1.000 | 0.857 |
+| markdown-lexical | 0.550 | 0.675 | 0.700 | 0.589 | 545.8 | 72.6 / 83.5 | 0 | 0.857 | 0.857 |
+| qdrant | 0.675 | 0.700 | 0.900 | 0.709 | 752.0 | 131.0 / 158.2 | 618.8 | 1.000 | 0.857 |
+
+Qdrant (Ollama `qwen3-embedding:0.6b`, sparse BM25, RRF) даёт лучший r@1, r@20 и MRR; sqlite-hybrid — лучший r@5. Build Qdrant в 20 раз дольше (618.8 s против 30.3 s), warm p50 на 40 % выше. Recall трёх sqlite/markdown legs совпал с frozen-прогонами до третьего знака.
 
 ### F9 — lifecycle recall
 
@@ -230,13 +254,15 @@ Regression: `tests/test_lifecycle_recall.py` (6 checks).
 | `test_setup_clients.py` | OK, 19 tests |
 | `eval_recall.py --audit` | 0 problems in 40 items |
 | `cog-brain lint`, `cog-brain health` | exit 0 |
+| `test_server.py` — документированный вид (живой vault, backend qdrant) | exit 1, 3 FAIL: `vault_status has counts` (manifest был пуст до первого index run), `write_note moc is single-wrapped` и `update_note preserved title` (кавычки frontmatter — устаревшие assertions: `frontmatter.py` менялся 2026-11-03, здесь не трогался). Цикл write → auto-index → search → delete на живом Qdrant зелёный, временные заметки удалены |
+| `probe_e2e.py` — реальный MCP stdio | exit 1, 2 FAIL: `vault_status counts` (633/634 — transient из-за собственной временной заметки probe; после прогона manifest 633/633, записей без файла нет), `chunks_per_note yields >1 chunk` (верхние hits живого индекса — одночанковые заметки; путь кода эквивалентен baseline). Handshake и tools/list зелёные |
 
-Вне зелёного набора — `test_server.py` и `probe_e2e.py` (раздел рисков). `uv sync` чист; `dryer` на изменённых source — дубликатов ≥ 0.8 нет.
+`uv sync` чист; `dryer` на изменённых source — дубликатов ≥ 0.8 нет. Переписанная история перепроверена scan'ом всех blobs.
 
 ## Неподтверждённое, ограничения, риски
 
-- Qdrant leg не измерен: `127.0.0.1:6333` connection refused, docker daemon выключен; запуск docker не выполнялся. Числа Qdrant в `eval/README.md` (baseline 2026-12-07) относятся к старому коду.
-- `tests/test_server.py` и `tests/probe_e2e.py` в документированном виде требуют Qdrant. `test_server.py` прогнан с sqlite-lexical во временном state dir: цикл write → auto-index → search → delete зелёный на реальном vault (632/632); 3 падения из-за пустого свежего индекса (окружение) и 2 — устаревшие assertions о кавычках frontmatter (последнее изменение `frontmatter.py` — 2026-11-03, в этой работе не трогался). `probe_e2e.py` наследует установленную конфигурацию (qdrant) и не запускался зелёным.
+- Qdrant измерен одним прогоном на живом vault после включения endpoint (см. Phase 4); в двух frozen-прогонах leg пропущен. Latency Qdrant на одной машине с Ollama — ориентир, не сравнение с выделенным сервером.
+- `tests/test_server.py` и `tests/probe_e2e.py` в документированном виде (живой vault, Qdrant) остаются не зелёными по причинам вне этой работы — пустой manifest на старте прогона, устаревшие assertions о кавычках frontmatter и содержимое живого индекса (см. Verification). Первый index run после пустого manifest пере-embed'ит весь vault через Ollama: ~12 минут на 1875 chunk.
 - Recall@5 sqlite-hybrid 0.725 ниже предложенного порога 0.755: morphology 0.625 (порог 0.75) и semantic 0.333 (порог 0.60). Dense-слой корректен, но default model `paraphrase-multilingual-MiniLM-L12-v2` на этом corpus порог не вытягивает; выбор модели и chunking — отдельная работа, здесь не менялись.
 - Project-scoped recall стоит на 7 items из 40: направление (scoped лучше unscoped на hybrid) устойчиво в двух запусках, статистическая база слабая.
 - Cold latency hybrid 0.7–1.0 s в каждом свежем процессе (CLI one-shot, hook) — загрузка fastembed; warm 90–150 ms. Latency-замеры на занятой машине шумят, cold читать как ориентир.
@@ -245,6 +271,6 @@ Regression: `tests/test_lifecycle_recall.py` (6 checks).
 - Полный индекс не обнаружит смену размерности при том же имени модели до первого отсутствующего vector.
 - `rank_candidates` и `Brain.search` — сложные функции (CC 19 и покрытие 100 % / 95 % на первом замере; после доработки pool-логики не перемеряно); упрощать не стал — рост fetch и memoization фильтра и есть источник сложности.
 - `mutator` не запускался: pytest-suite в репозитории нет. `dryer` на изменённых source: дубликатов ≥ 0.8 нет. `crapper`: в изменённых source функций с CRAP > 10 нет (худшая `_sync_vec` 10.0); в `tests/eval_recall.py` выше порога предсуществующие `_audit`, `_load`, `_run`, `_print_report`, `main`.
-- F10: exposure в истории git остаётся, пока владелец не решит иначе. `eval/last_run.json` заменён на redacted run sqlite-hybrid по frozen-снапшоту; `eval/queries.json` не менялся.
+- F10 после force-push: старые коммиты остаются доступны на GitHub по SHA до сборки мусора — запрос в GitHub Support делает владелец. Другие клоны репозитория нужно пересоздать или сбросить на новую `origin/main`. Backup bundle рядом с репозиторием содержит private-файлы — удалить после проверки.
 - `COG_BRAIN_EVAL_FAKE_EMBEDDER=1` — тестовый opt-in fake embedder'а в harness (только для офлайн self-check); по умолчанию hybrid leg использует реальную модель.
 - Снапшоты vault и индексы benchmark лежали в `/tmp` и удалены по завершении.
