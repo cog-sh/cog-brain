@@ -26,8 +26,8 @@ src/cog_brain/
   clients.py     additional native client adapters and instruction fallbacks
   bootstrap.py   opt-in service setup, readiness and configuration handover
   assets/       shared skill, note formats, native lifecycle extension
-  server.py     MCP compatibility adapter (stdio / --http / --simple-http)
-  cli.py        operator commands
+  server.py     MCP compatibility adapter (stdio / --http; needs the mcp extra)
+  cli.py        operator commands, --simple-http JSON API
   indexer.py    incremental sync CLI
   ingest.py     chat-export → Markdown adapter
   harnesses.py  per-harness MCP config emitter (claude/cursor/codex/opencode/…)

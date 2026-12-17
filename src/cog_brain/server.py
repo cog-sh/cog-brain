@@ -3,8 +3,20 @@ import sys
 import inspect
 import json
 from functools import wraps
-from mcp.server.fastmcp import FastMCP
-from mcp.types import CallToolResult, TextContent
+
+# One line, on purpose: it is printed verbatim by `__main__.py` and raised by
+# `import cog_brain.server` when the optional mcp extra is missing.
+_HINT = ('cog-brain MCP serving needs the optional "mcp" extra; fix with '
+         'uv tool install "cog-brain[mcp]" or '
+         'uvx --from "cog-brain[mcp] @ git+https://github.com/cog-sh/cog-brain" cog-brain')
+try:
+    from mcp.server.fastmcp import FastMCP
+    from mcp.types import CallToolResult, TextContent
+except ImportError as e:
+    if __name__ == "__main__":  # `python -m cog_brain.server` prints the hint, not a traceback
+        print(_HINT, file=sys.stderr)
+        raise SystemExit(1) from None
+    raise ImportError(_HINT) from e
 from cog_brain.operations import *  # preserve existing direct-import consumers
 from cog_brain import errors, operations
 
@@ -80,27 +92,6 @@ def find_similar(text: str, k: int = 5) -> str:
 for _tool in (capture, handoff, project, context, find_similar):
     mcp.add_tool(_adapter(_tool), structured_output=False)
 
-# --------------------------------------------------------------------------- simple HTTP API
-
-def serve_simple_http():
-    """Plain JSON API for nvim/curl: POST /search {"query":..., "k":8} -> results."""
-    from http.server import BaseHTTPRequestHandler, HTTPServer
-    class H(BaseHTTPRequestHandler):
-        def do_POST(self):
-            n = int(self.headers.get("Content-Length", 0))
-            req = json.loads(self.rfile.read(n) or b"{}")
-            if self.path.rstrip("/") == "/status":
-                res = vault_status()
-            else:
-                res = semantic_search(req.get("query", ""), req.get("k", 8), req.get("tag"),
-                                      req.get("folder"), req.get("chunks_per_note", 1))
-            self.send_response(200)
-            self.send_header("Content-Type", "application/json")
-            self.end_headers()
-            self.wfile.write(res.encode())
-        def log_message(self, *a): pass
-    print("simple http on 127.0.0.1:8766")
-    HTTPServer(("127.0.0.1", 8766), H).serve_forever()
 
 def main() -> None:
     # `cog-brain <op>` runs the operator CLI; a bare `cog-brain` (what MCP clients
@@ -113,6 +104,7 @@ def main() -> None:
         cli.main()
         return
     if "--simple-http" in sys.argv:
+        from cog_brain.cli import serve_simple_http
         serve_simple_http()
     elif "--http" in sys.argv:
         mcp.settings.host = "127.0.0.1"

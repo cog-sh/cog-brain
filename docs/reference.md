@@ -151,13 +151,17 @@ silently borrow another project's context.
 
 ## MCP clients
 
+The launch source carries the `[mcp]` extra, which the MCP adapter needs since it
+became an optional dependency; a bare `git+…` source installs without it and the
+server exits with a one-line fix.
+
 ```json
 {
   "mcpServers": {
     "cog-brain": {
       "type": "stdio",
       "command": "uvx",
-      "args": ["--from", "git+https://github.com/cog-sh/cog-brain", "cog-brain"],
+      "args": ["--from", "cog-brain[mcp] @ git+https://github.com/cog-sh/cog-brain", "cog-brain"],
       "env": { "COG_BRAIN_BACKEND": "sqlite" }
     }
   }

@@ -22,9 +22,10 @@ NAME = "cog-brain"
 
 # Source for `uvx --from <source> cog-brain`. Override per-invocation with
 # `--source`; override the default for everyone with COG_BRAIN_MCP_SOURCE.
-# A git URL, a local path, or a PyPI project name all work.
+# A git URL, a local path, or a PyPI project name all work. The default carries
+# the [mcp] extra, which the server needs since mcp became an optional dependency.
 DEFAULT_SOURCE = os.environ.get(
-    "COG_BRAIN_MCP_SOURCE", "git+https://github.com/cog-sh/cog-brain"
+    "COG_BRAIN_MCP_SOURCE", "cog-brain[mcp] @ git+https://github.com/cog-sh/cog-brain"
 )
 
 # Formats: how a client spells a local server.

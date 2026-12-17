@@ -38,6 +38,19 @@ engine runs locally without Docker or an embedding service.
 uv tool install git+https://github.com/cog-sh/cog-brain
 ```
 
+This installs the Python API, CLI and lifecycle hooks. Serving MCP to a client is
+opt-in and needs the `mcp` extra:
+
+```bash
+uv tool install "cog-brain[mcp] @ git+https://github.com/cog-sh/cog-brain"
+```
+
+> **Upgrading an existing MCP setup?** After the upgrade the MCP server no longer
+> starts without that extra: it prints a one-line fix and exits instead of a
+> traceback. Reinstall with the command above, or point your client's `--from`
+> source at `"cog-brain[mcp] @ git+https://github.com/cog-sh/cog-brain"`. Hook and
+> API integrations never need the extra.
+
 Point it at your existing vault and build the local index:
 
 ```bash

@@ -217,6 +217,29 @@ def _hook(args) -> int:
     return 0
 
 
+def serve_simple_http() -> None:
+    """Plain JSON API for nvim/curl (`cog-brain --simple-http`): POST /search {"query":..., "k":8}."""
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+    from cog_brain import operations
+
+    class H(BaseHTTPRequestHandler):
+        def do_POST(self):
+            n = int(self.headers.get("Content-Length", 0))
+            req = json.loads(self.rfile.read(n) or b"{}")
+            if self.path.rstrip("/") == "/status":
+                res = operations.vault_status()
+            else:
+                res = operations.semantic_search(req.get("query", ""), req.get("k", 8), req.get("tag"),
+                                                 req.get("folder"), req.get("chunks_per_note", 1))
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(res.encode())
+        def log_message(self, *a): pass
+    print("simple http on 127.0.0.1:8766")
+    HTTPServer(("127.0.0.1", 8766), H).serve_forever()
+
+
 def _print(text: str) -> int:
     """Print an operation's JSON, or its error text with a non-zero exit."""
     print(text)
