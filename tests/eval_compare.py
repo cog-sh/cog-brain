@@ -6,8 +6,9 @@ per backend (cog_brain.config freezes at import, so backends cannot share a proc
         --state-dir /tmp/cmp --repo /some/repo --collection cog_brain_eval_scratch
 
 Backends: `sqlite-lexical` (BM25 only), `sqlite-hybrid` (BM25 + sqlite-vec; the dense leg
-runs on a deterministic fake embedder so the benchmark never downloads a model or touches
-the network), `markdown-lexical` (no index), and `qdrant` — only with `--collection`, only
+embeds with the real local fastembed model — the offline self-check opts into a
+deterministic fake embedder by setting `COG_BRAIN_EVAL_FAKE_EMBEDDER=1`), `markdown-lexical`
+(no index), and `qdrant` — only with `--collection`, only
 when the configured Qdrant and Ollama endpoints answer within 2 s (the driver never starts
 docker), and never under the configured collection name. `qdrant`'s scratch collection is
 deleted again afterwards. The vault is read-only throughout; sqlite indexes are built by
@@ -55,6 +56,11 @@ _spec.loader.exec_module(eval_recall)
 
 class BenchError(Exception):
     """One backend's run failed; the others still benchmark."""
+
+
+def _fake_opt_in(env: dict) -> bool:
+    """Only the offline self-check sets this; everyone else benchmarks the real model."""
+    return str(env.get("COG_BRAIN_EVAL_FAKE_EMBEDDER", "")).lower() in ("1", "true", "yes")
 
 
 FAKE_EMBEDDER = '''\
@@ -117,7 +123,7 @@ import time
 
 src, payload_path, out_path = sys.argv[1:4]
 sys.path.insert(0, src)
-if os.environ.get("COG_BRAIN_SQLITE_VEC", "").lower() in ("true", "1", "yes"):
+if os.environ.get("COG_BRAIN_EVAL_FAKE_EMBEDDER", "").lower() in ("true", "1", "yes"):
     import fake_embedder
     fake_embedder.install()
 from cog_brain import Brain, chunking, config
@@ -262,7 +268,7 @@ def _build_index(label: str, env: dict, helpers: Path) -> float:
     """Wall seconds of the `indexer --full` subprocess; markdown has nothing to build."""
     if label not in ("sqlite-lexical", "sqlite-hybrid", "qdrant"):
         return 0.0
-    if label == "sqlite-hybrid":  # the fake embedder must be in place before indexing
+    if label == "sqlite-hybrid" and _fake_opt_in(env):  # the fake embedder must be in place before indexing
         cmd = [sys.executable, str(helpers / "bridge.py"), str(SRC),
                str(SRC / "cog_brain" / "indexer.py"), "--full"]
     else:
@@ -272,9 +278,11 @@ def _build_index(label: str, env: dict, helpers: Path) -> float:
 
 def _bench(label: str, args, base: dict, helpers: Path) -> dict:
     """One backend end to end; every step in its own subprocess."""
+    fake = _fake_opt_in(base)
     bdir = args.state_dir / label
     bdir.mkdir(parents=True, exist_ok=True)
-    for name, text in (("fake_embedder.py", FAKE_EMBEDDER), ("bridge.py", BRIDGE), ("runner.py", RUNNER)):
+    for name, text in ((("fake_embedder.py", FAKE_EMBEDDER), ("bridge.py", BRIDGE)) if fake
+                       else (("bridge.py", BRIDGE),)) + (("runner.py", RUNNER),):
         (helpers / name).write_text(text, encoding="utf-8")
     queries_copy = bdir / "queries.json"
     queries_copy.write_bytes(args.queries.read_bytes())
@@ -285,7 +293,7 @@ def _bench(label: str, args, base: dict, helpers: Path) -> dict:
 
     recall_cmd = ([sys.executable, str(helpers / "bridge.py"), str(SRC),
                    str(REPO / "tests" / "eval_recall.py"), "--queries", str(queries_copy)]
-                  if label == "sqlite-hybrid" else
+                  if label == "sqlite-hybrid" and fake else
                   [sys.executable, str(REPO / "tests" / "eval_recall.py"), "--queries", str(queries_copy)])
     try:
         _run(recall_cmd, env, timeout=1800, what=f"{label} recall eval", ok_codes=(0, 1))

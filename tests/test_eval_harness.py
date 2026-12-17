@@ -125,14 +125,22 @@ check("queries field has no absolute path",
       last_run["queries"])
 
 # ------------------------------------------------------- eval_compare run: 3 backends, skip
+_spec_cmp = importlib.util.spec_from_file_location("eval_compare", REPO / "tests" / "eval_compare.py")
+eval_compare = importlib.util.module_from_spec(_spec_cmp)
+_spec_cmp.loader.exec_module(eval_compare)
+gate = getattr(eval_compare, "_fake_opt_in", None)
+check("the hybrid leg embeds with the real model unless this check opts into the fake",
+      callable(gate) and not gate({}) and gate({"COG_BRAIN_EVAL_FAKE_EMBEDDER": "1"}),
+      "no _fake_opt_in gate in eval_compare" if gate is None else str(gate({})))
+
 print("== eval_compare run: backends, scoped recall, qdrant skip ==")
 cmp_out = TD / "cmp.json"
 run = subprocess.run([sys.executable, str(REPO / "tests" / "eval_compare.py"),
                       "--vault", str(VAULT), "--queries", str(QUERIES),
                       "--state-dir", str(TD / "cmp"), "--out", str(cmp_out),
                       "--repo", str(REPO_DIR), "--collection", "eval_harness_scratch"],
-                     capture_output=True, text=True, timeout=900, env=dict(os.environ),
-                     cwd=str(REPO))
+                     capture_output=True, text=True, timeout=900,
+                     env=dict(os.environ, COG_BRAIN_EVAL_FAKE_EMBEDDER="1"), cwd=str(REPO))
 check("eval_compare exits 0", run.returncode == 0,
       f"rc={run.returncode}, stderr={run.stderr.strip()[-300:]}")
 check("console prints one comparison table",

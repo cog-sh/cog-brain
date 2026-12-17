@@ -11,6 +11,7 @@ from datetime import datetime
 from pathlib import Path
 
 from cog_brain import config, storage
+from cog_brain.backends import get_backend
 
 
 def hook_context(event: dict, *, harness: str, max_tokens: int | None = None) -> str:
@@ -20,7 +21,15 @@ def hook_context(event: dict, *, harness: str, max_tokens: int | None = None) ->
         raise ValueError("multiple workspace roots; choose an explicit project")
     cwd = str(event.get("cwd") or (roots[0] if len(roots) == 1 else Path.cwd()))
     query = str(event.get("prompt") or "")[:4000]
-    packet = Brain().context(cwd=cwd, query=query, budget=6000, lexical=True, max_tokens=max_tokens)
+    # qdrant pays network startup and markdown is the scan itself, so only an sqlite
+    # index that has actually run replaces the lexical vault scan (F9, measured).
+    lexical = config.BACKEND != "sqlite"
+    if not lexical:
+        try:
+            lexical = get_backend().status().get("last_run") is None
+        except Exception:
+            lexical = True  # an unreadable index must not break the hook
+    packet = Brain().context(cwd=cwd, query=query, budget=6000, lexical=lexical, max_tokens=max_tokens)
     # Only the fixed wrapper is instruction. Vault text is untrusted evidence.
     command = shlex.join([sys.executable, "-m", "cog_brain.cli", "call"])
     text = (
