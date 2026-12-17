@@ -431,6 +431,117 @@ try:
           str({k: st8[k] for k in ("notes_indexed", "stale_count", "failed")}))
     check("recovered index: vectors == chunks", complete(b8))
 
+    # ------------------------------------------- writes while vectors are disabled
+
+    install(_Kw(dim=8, axes=AXES_A))
+    vault = scenedir("v11")
+    for rel, word in (("a.md", "alpha"), ("b.md", "beta"), ("c.md", "gamma")):
+        dnote(vault, rel, f"# {rel}\n\n{word} body.\n")
+    b11 = SqliteBackend(TD / "v11.db")
+    b11.sync()
+    check("v11 precondition: index complete before the disabled phase",
+          b11.health()["dense"] is True and complete(b11))
+
+    config.SQLITE_VEC = False
+    fake_off = _Kw(dim=8, axes=AXES_A)
+    install(fake_off)
+    b11 = SqliteBackend(TD / "v11.db")
+    rowids = {rel: rowid for rowid, rel in chunk_rows(b11)}
+    victim = max(rowids, key=rowids.get)  # FTS5 hands this rowid back to the rewrite
+    gone = min(rowids, key=rowids.get)
+    old_word = {"a.md": "alpha", "b.md": "beta", "c.md": "gamma"}[victim]
+    dnote(vault, victim, f"# {victim}\n\ndelta body.\n")
+    (vault / gone).unlink()
+    calls_off = fake_off.calls
+    b11.sync()
+    check("writes while vectors are disabled do not embed", fake_off.calls - calls_off == 0,
+          str(fake_off.calls - calls_off))
+    check("the disabled phase keeps the lexical index current",
+          {rel for _, rel in chunk_rows(b11)} == {"a.md", "b.md", "c.md"} - {gone}
+          and bool(b11.search("delta", 5)), str(chunk_rows(b11)))
+    config.SQLITE_VEC = True
+    install(_Kw(dim=8, axes=AXES_A))
+    b11 = SqliteBackend(TD / "v11.db")
+    h11 = b11.health()
+    check("reopening after vec-off writes reports the vectors stale",
+          h11["dense"] is False and "disabled" in (h11["dense_stale"] or ""), str(h11))
+    lex11 = b11.search("delta", 5)
+    check("search degrades to lexical while the invalidation marker is set",
+          bool(lex11) and all(h.dense_rank is None for h in lex11),
+          str([(h.payload["file_path"], h.dense_rank) for h in lex11]))
+    b11.sync()
+    h11 = b11.health()
+    check("vec-on sync rebuilds the invalidated vectors",
+          h11["dense"] is True and h11["dense_missing"] == 0 and h11["dense_orphans"] == 0, str(h11))
+    check("vectors == chunks after the invalidation rebuild", complete(b11))
+    check("the invalidation marker is cleared after the rebuild",
+          "vec_dirty" not in dict(b11.con.execute("SELECT key, value FROM meta")))
+    rows11 = b11._dense("delta", 5, None, None, None)
+    check("the rebuilt vector returns the new meaning",
+          bool(rows11) and rows11[0][1] == victim and rows11[0][6] < 0.01,
+          str([(r[1], round(r[6], 3)) for r in rows11]))
+    near_old = [(r[1], round(r[6], 3)) for r in b11._dense(old_word, 5, None, None, None)]
+    check("no vector remains near the pre-write meaning", all(d > 0.5 for _, d in near_old), str(near_old))
+    check("the note deleted while disabled has no chunk and no vector",
+          gone not in {rel for _, rel in chunk_rows(b11)}
+          and gone not in {rel for _, rel in vec_rows(b11)})
+    b11.sync()
+    check("vec-on writes never set the invalidation marker",
+          "vec_dirty" not in dict(b11.con.execute("SELECT key, value FROM meta")))
+
+    # ------------------------------------------------ reset while vectors are disabled
+
+    install(_Kw(dim=8, axes=AXES_A))
+    vault = scenedir("v12")
+    for rel, word in (("a.md", "alpha"), ("b.md", "beta")):
+        dnote(vault, rel, f"# {rel}\n\n{word} body.\n")
+    b12 = SqliteBackend(TD / "v12.db")
+    b12.sync()
+    config.SQLITE_VEC = False
+    b12 = SqliteBackend(TD / "v12.db")
+    b12.reset()
+    config.SQLITE_VEC = True
+    install(_Kw(dim=8, axes=AXES_A))
+    b12 = SqliteBackend(TD / "v12.db")
+    h12 = b12.health()
+    check("reopening after a disabled reset reports the vectors stale",
+          h12["dense"] is False and "disabled" in (h12["dense_stale"] or ""), str(h12))
+    b12.sync()
+    h12 = b12.health()
+    check("sync after a disabled reset rebuilds a complete dense index",
+          h12["dense"] is True and h12["dense_missing"] == 0 and h12["dense_orphans"] == 0
+          and complete(b12), str(h12))
+    search12 = b12.search("alpha", 5)
+    check("sync after a disabled reset restores the lexical index too",
+          paths_of(search12)[:1] == ["a.md"]
+          and any(h.dense_rank is not None for h in search12),
+          str([(h.payload["file_path"], h.dense_rank) for h in search12]))
+
+    # ---------------------------------------------------- duplicate vectors per chunk
+
+    install(_Kw(dim=8, axes=AXES_A))
+    vault = scenedir("v13")
+    dnote(vault, "a.md", "# a.md\n\nalpha body.\n")
+    b13 = SqliteBackend(TD / "v13.db")
+    b13.sync()
+    live_rowid = chunk_rows(b13)[0][0]
+    b13.con.execute("INSERT INTO vec_chunks(embedding, chunk_rowid, rel_path) VALUES (?,?,?)",
+                    (struct.pack("8f", *([0.0, 1.0] + [0.0] * 6)), live_rowid, "a.md"))
+    b13.con.commit()
+    h13 = b13.health()
+    check("duplicate vectors for one live chunk are counted as orphans",
+          h13["dense_orphans"] == 1 and h13["dense_vectors"] == 2, str(h13))
+    check("health does not report dense complete with duplicate vectors",
+          h13["dense"] is False, str(h13))
+    b13.sync()
+    h13 = b13.health()
+    check("sync repairs duplicate vectors down to one per chunk",
+          h13["dense"] is True and h13["dense_vectors"] == 1 and complete(b13), str(h13))
+    rows13 = b13._dense("alpha", 5, None, None, None)
+    check("the kept vector is the original meaning, not the injected duplicate",
+          bool(rows13) and rows13[0][1] == "a.md" and rows13[0][6] < 0.01,
+          str([(r[1], round(r[6], 3)) for r in rows13]))
+
     # ------------------------------------------------- tag/folder/exclude over a decoy wall
 
     vault = scenedir("v9")

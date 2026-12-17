@@ -12,12 +12,14 @@ The vec0 table declares ``distance_metric=cosine`` in its DDL (a column
 constraint; vec0's default is L2, which ranks unnormalised vectors differently).
 Vector compatibility — model name, dimension, metric — is stored in ``meta`` and
 decided at open without any embedding: opening an index never embeds and never
-rebuilds. A changed model or dimension only marks the table stale; ``search``
-degrades to lexical and never mutates the index, and the next ``sync()`` drops
-and rebuilds the table, embedding exactly the chunks that still lack a vector —
-an incremental sync of a current index embeds nothing. Embedding failures never
-raise out of ``search`` and never block a note's lexical indexing; they surface
-in ``status()``/``health()``, and the next sync backfills.
+rebuilds. A changed model or dimension — or a write made while
+``COG_BRAIN_SQLITE_VEC`` was off, recorded as a ``vec_dirty`` marker because the
+vec0 module is not loaded to clean up itself — only marks the table stale:
+``search`` degrades to lexical and never mutates the index, and the next
+``sync()`` drops and rebuilds the table, embedding exactly the chunks that still
+lack a vector — an incremental sync of a current index embeds nothing. Embedding
+failures never raise out of ``search`` and never block a note's lexical indexing;
+they surface in ``status()``/``health()``, and the next sync backfills.
 
 Set ``COG_BRAIN_SQLITE_VEC=false`` for BM25-only behaviour (the pre-0.3 default).
 """
@@ -119,7 +121,17 @@ class SqliteBackend:
     def _vec_meta(self) -> dict:
         rows = dict(self.con.execute("SELECT key, value FROM meta WHERE key LIKE 'vec\\_%' ESCAPE '\\'"))
         return {"dims": int(rows["vec_dims"]) if "vec_dims" in rows else None,
-                "model": rows.get("vec_model"), "metric": rows.get("vec_metric")}
+                "model": rows.get("vec_model"), "metric": rows.get("vec_metric"),
+                "dirty": "vec_dirty" in rows}
+
+    def _mark_vec_dirty(self) -> None:
+        """Persisted invalidation for vectors that could not be cleaned up because
+        the vec0 module is not loaded (``COG_BRAIN_SQLITE_VEC=false``): the next
+        vec-on sync drops and rebuilds instead of trusting rows we could not touch.
+        Only set when a vector table actually exists, and never during vec-on
+        writes, which clean up directly."""
+        if self._vec is None and self._vec_table():
+            self.con.execute("INSERT OR REPLACE INTO meta VALUES ('vec_dirty', '1')")
 
     def _model_stale(self, model: str | None) -> str | None:
         if model is not None and model != config.EMBED_MODEL_FASTEMBED:
@@ -128,10 +140,13 @@ class SqliteBackend:
 
     def _vec_stale_reason(self, meta: dict, table: bool) -> str | None:
         """Why the vector table cannot be used as it is, if at all: a changed
-        model, or a table predating the stored metric/dimension."""
+        model, writes made while vectors were disabled, or a table predating the
+        stored metric/dimension."""
         model_stale = self._model_stale(meta["model"])
         if model_stale:
             return model_stale
+        if meta["dirty"]:
+            return "vectors invalidated by writes made while vectors were disabled"
         if table and (meta["metric"] != _VEC_METRIC or meta["dims"] is None):
             return "vector table without stored metric/dimension metadata"
         return None
@@ -166,6 +181,8 @@ class SqliteBackend:
                     # Old vectors would alias onto the rebuilt chunks: FTS5 hands the
                     # freed rowids straight back out. The sync below re-embeds all.
                     self.con.execute("DELETE FROM vec_chunks")
+                else:
+                    self._mark_vec_dirty()
                 rebuild = True
             self.con.execute(_CHUNKS)
         if rebuild:
@@ -176,8 +193,11 @@ class SqliteBackend:
     def _forget(self, rel: str) -> None:
         # Vectors first: their rows key on chunk rowids, and FTS5 hands a deleted
         # rowid to the very next insert — deleting chunks first would weld an old
-        # vector onto the new text.
-        if self._vec is not None and self._vec_table():
+        # vector onto the new text. Without the extension loaded we cannot touch
+        # vec0 at all; the dirty marker makes the next vec-on sync rebuild instead.
+        if self._vec is None:
+            self._mark_vec_dirty()
+        elif self._vec_table():
             self.con.execute("DELETE FROM vec_chunks WHERE rel_path=?", (rel,))
         self.con.execute("DELETE FROM chunks WHERE rel_path=?", (rel,))
         self.con.execute("DELETE FROM files WHERE rel_path=?", (rel,))
@@ -253,17 +273,23 @@ class SqliteBackend:
 
     def _drop_vec_orphans(self) -> set[int]:
         """A vector whose chunk is gone — or whose chunk now carries other text (FTS5
-        reuses deleted rowids) — would serve old text as a hit for new. Deletes such
-        rows and returns the chunk rowids that still carry a vector."""
-        vec_rows = self.con.execute("SELECT rowid, chunk_rowid, rel_path FROM vec_chunks").fetchall()
+        reuses deleted rowids) — would serve old text as a hit for new, and two
+        vectors on one chunk would both rank. Deletes such rows (oldest duplicate
+        wins) and returns the chunk rowids that still carry exactly one vector."""
+        vec_rows = self.con.execute(
+            "SELECT rowid, chunk_rowid, rel_path FROM vec_chunks ORDER BY rowid").fetchall()
         chunk_paths = dict(self.con.execute("SELECT rowid, rel_path FROM chunks"))
-        dead = [rowid for rowid, chunk_rowid, rel_path in vec_rows
-                if chunk_paths.get(chunk_rowid) != rel_path]
+        dead: list[int] = []
+        have: set[int] = set()
+        for rowid, chunk_rowid, rel_path in vec_rows:
+            if chunk_paths.get(chunk_rowid) != rel_path or chunk_rowid in have:
+                dead.append(rowid)
+            else:
+                have.add(chunk_rowid)
         if dead:
             self.con.executemany("DELETE FROM vec_chunks WHERE rowid=?", [(rowid,) for rowid in dead])
             self.con.commit()
-        return {chunk_rowid for _, chunk_rowid, rel_path in vec_rows
-                if chunk_paths.get(chunk_rowid) == rel_path}
+        return have
 
     def _note_failure(self, rel: str, error: str) -> None:
         """Record an embedding failure where status() shows it; the note stays
@@ -276,7 +302,7 @@ class SqliteBackend:
     def _reembed_all(self, dims: int) -> None:
         """Restart the vector pass from scratch around an observed dimension."""
         self.con.execute("DROP TABLE vec_chunks")
-        self.con.execute("DELETE FROM meta WHERE key IN ('vec_dims', 'vec_model', 'vec_metric')")
+        self.con.execute("DELETE FROM meta WHERE key IN ('vec_dims', 'vec_model', 'vec_metric', 'vec_dirty')")
         self.con.commit()
         self._create_vec_table(dims)
         self._embed_missing(dims, retried=True)
@@ -326,7 +352,7 @@ class SqliteBackend:
         if stale and table:
             self.con.execute("DROP TABLE vec_chunks")
         if stale:
-            self.con.execute("DELETE FROM meta WHERE key IN ('vec_dims', 'vec_model', 'vec_metric')")
+            self.con.execute("DELETE FROM meta WHERE key IN ('vec_dims', 'vec_model', 'vec_metric', 'vec_dirty')")
             self.con.commit()
         self._create_vec_table(dims)
         self._embed_missing(dims)
@@ -461,26 +487,32 @@ class SqliteBackend:
         self.con.execute("DELETE FROM meta")
         self.con.execute("DELETE FROM snapshots")
         self.con.execute("DELETE FROM failures")
+        # After meta is gone the marker must be (re)written, or a later vec-on open
+        # would trust the rows reset could not delete.
+        if self._vec is None:
+            self._mark_vec_dirty()
         self.con.commit()
 
     def _vec_counts(self) -> dict:
         """The numbers behind ``dense``: vectors stored, chunks still missing one,
-        orphaned vectors."""
+        orphaned vectors — rows beyond one per live chunk count as orphans."""
         vec_rows = (self.con.execute("SELECT chunk_rowid, rel_path FROM vec_chunks").fetchall()
                     if self._vec_table() else [])
         chunk_paths = dict(self.con.execute("SELECT rowid, rel_path FROM chunks"))
-        healthy = sum(1 for chunk_rowid, rel_path in vec_rows
-                      if chunk_paths.get(chunk_rowid) == rel_path)
+        have: set[int] = set()
+        healthy_rows = 0
+        for chunk_rowid, rel_path in vec_rows:
+            if chunk_paths.get(chunk_rowid) == rel_path and chunk_rowid not in have:
+                healthy_rows += 1
+                have.add(chunk_rowid)
         if self._dims is not None:
-            have = {chunk_rowid for chunk_rowid, rel_path in vec_rows
-                    if chunk_paths.get(chunk_rowid) == rel_path}
             missing = sum(1 for rowid in chunk_paths if rowid not in have)
         elif not self._vec_table():
             missing = len(chunk_paths)  # vectors were never built: every chunk is missing
         else:
             missing = None  # stale table: unknown until the rebuild
         return {"dense_vectors": len(vec_rows), "dense_missing": missing,
-                "dense_orphans": len(vec_rows) - healthy}
+                "dense_orphans": len(vec_rows) - healthy_rows}
 
     def _dense_health(self) -> dict:
         """``dense`` stays a boolean — recall complete and compatible; the numbers
